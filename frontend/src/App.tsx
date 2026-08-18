@@ -3,7 +3,7 @@ import axios from 'axios';
 import {
   GitBranch, Upload, Play, Download, Copy, Check,
   Code2, BarChart2, LayoutGrid, Settings, RefreshCw,
-  AlertCircle, Layers, ChevronRight,
+  AlertCircle, Layers, ChevronRight, Sun, Moon,
   ZoomIn, ZoomOut, Maximize2, Minimize2, RotateCcw, Move, Focus,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
@@ -89,6 +89,14 @@ export default function App() {
   const [copied,       setCopied]       = useState(false);
   const [activeTab,    setActiveTab]    = useState<'editor' | 'output'>('editor');
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [theme, setTheme] = useState<'dark' | 'light'>(() => {
+    return (localStorage.getItem('jellyflow_theme') as 'dark' | 'light') || 'dark';
+  });
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+    localStorage.setItem('jellyflow_theme', theme);
+  }, [theme]);
 
   const containerRef = useRef<HTMLDivElement>(null);
 
@@ -377,6 +385,17 @@ export default function App() {
 
             {/* Action buttons — Haulix style */}
             <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              {/* Theme Toggle */}
+              <button
+                className="btn btn-ghost"
+                style={{ padding: '0 10px' }}
+                onClick={() => setTheme(t => (t === 'dark' ? 'light' : 'dark'))}
+                title={theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+              >
+                {theme === 'dark' ? <Sun size={14} /> : <Moon size={14} />}
+                {theme === 'dark' ? 'Light' : 'Dark'}
+              </button>
+
               {/* Upload */}
               <div className="file-input-wrapper">
                 <button className="btn btn-ghost" title="Upload .json file">
@@ -488,7 +507,7 @@ export default function App() {
                 language="json"
                 value={jsonInput}
                 onChange={v => { setJsonInput(v ?? ''); setServerError(null); }}
-                theme="vs-dark"
+                theme={theme === 'dark' ? 'vs-dark' : 'vs'}
                 options={{
                   minimap: { enabled: false },
                   fontSize: 13,
