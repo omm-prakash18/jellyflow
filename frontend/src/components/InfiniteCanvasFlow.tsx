@@ -56,8 +56,8 @@ const DEFAULT_FLOW_DATA: FlowData = {
   ],
 };
 
-const NODE_WIDTH = 220;
-const NODE_HEIGHT = 90;
+const NODE_WIDTH = 240;
+const NODE_HEIGHT = 85;
 
 export function parseArbitraryJsonToFlow(jsonStr: string): FlowData {
   if (!jsonStr || !jsonStr.trim()) return DEFAULT_FLOW_DATA;
@@ -88,89 +88,123 @@ export function parseArbitraryJsonToFlow(jsonStr: string): FlowData {
       };
     }
 
-    // 2. Universal arbitrary JSON object/array parser
-    const nodes: FlowNode[] = [];
-    const edges: FlowEdge[] = [];
-    const levelCounts: Record<number, number> = {};
-
-    function getPosition(depth: number) {
-      const count = levelCounts[depth] || 0;
-      levelCounts[depth] = count + 1;
-      const x = 60 + depth * 280;
-      const y = 60 + count * 130;
-      return { x, y };
+    // 2. Tree structure & clean subtree height layout
+    interface TreeNode {
+      id: string;
+      key: string;
+      value: any;
+      type: string;
+      sublabel?: string;
+      depth: number;
+      children: TreeNode[];
+      x: number;
+      y: number;
+      treeHeight: number;
     }
 
-    function processValue(val: any, parentId: string, keyName: string, depth: number) {
-      if (depth > 8) return;
-
-      const currentId = parentId ? `${parentId}.${keyName}` : keyName;
-      const pos = getPosition(depth);
+    function createTree(val: any, keyName: string, parentPath: string, depth: number): TreeNode {
+      const currentPath = parentPath ? `${parentPath}.${keyName}` : keyName;
+      let nodeType = 'process';
+      let sublabel: string | undefined = undefined;
+      const children: TreeNode[] = [];
 
       if (val === null || val === undefined) {
-        nodes.push({
-          id: currentId,
-          type: 'process',
-          label: keyName,
-          sublabel: 'null',
-          x: pos.x,
-          y: pos.y,
-          status: 'idle',
-        });
+        nodeType = 'process';
+        sublabel = 'null';
       } else if (typeof val !== 'object') {
         const isBool = typeof val === 'boolean';
-        nodes.push({
-          id: currentId,
-          type: isBool ? 'decision' : typeof val === 'number' ? 'api' : 'process',
-          label: keyName,
-          sublabel: String(val),
-          x: pos.x,
-          y: pos.y,
-          status: isBool ? 'active' : 'success',
-        });
+        nodeType = isBool ? 'decision' : typeof val === 'number' ? 'api' : 'process';
+        sublabel = String(val);
       } else if (Array.isArray(val)) {
-        nodes.push({
-          id: currentId,
-          type: 'database',
-          label: keyName,
-          sublabel: `Array [${val.length} items]`,
-          x: pos.x,
-          y: pos.y,
-          status: 'active',
-        });
-
-        val.forEach((item, idx) => {
-          const itemKey = `[${idx}]`;
-          processValue(item, currentId, itemKey, depth + 1);
-        });
+        nodeType = 'database';
+        sublabel = `Array [${val.length} items]`;
+        if (depth < 5) {
+          val.forEach((item, idx) => {
+            children.push(createTree(item, `[${idx}]`, currentPath, depth + 1));
+          });
+        }
       } else {
-        nodes.push({
-          id: currentId,
-          type: depth === 0 ? 'start' : 'process',
-          label: keyName,
-          sublabel: `Object {${Object.keys(val).length} keys}`,
-          x: pos.x,
-          y: pos.y,
-          status: depth === 0 ? 'success' : 'active',
-        });
-
-        Object.entries(val).forEach(([k, v]) => {
-          processValue(v, currentId, k, depth + 1);
-        });
+        nodeType = depth === 0 ? 'start' : 'process';
+        sublabel = `Object {${Object.keys(val).length} keys}`;
+        if (depth < 5) {
+          Object.entries(val).forEach(([k, v]) => {
+            children.push(createTree(v, k, currentPath, depth + 1));
+          });
+        }
       }
 
-      if (parentId) {
-        edges.push({
-          id: `e-${parentId}-${currentId}`,
-          source: parentId,
-          target: currentId,
-          animated: true,
-        });
-      }
+      return {
+        id: currentPath,
+        key: keyName,
+        value: val,
+        type: nodeType,
+        sublabel,
+        depth,
+        children,
+        x: 0,
+        y: 0,
+        treeHeight: 1,
+      };
     }
 
     const rootLabel = Array.isArray(data) ? 'JSON Array' : 'JSON Root';
-    processValue(data, '', rootLabel, 0);
+    const rootTree = createTree(data, rootLabel, '', 0);
+
+    // Calculate subtree heights for clean vertical spacing
+    function calcTreeHeight(node: TreeNode): number {
+      if (node.children.length === 0) {
+        node.treeHeight = 1;
+        return 1;
+      }
+      let h = 0;
+      node.children.forEach(child => {
+        h += calcTreeHeight(child);
+      });
+      node.treeHeight = Math.max(h, 1);
+      return node.treeHeight;
+    }
+
+    calcTreeHeight(rootTree);
+
+    // Assign positions cleanly without line overlaps
+    const NODE_H_GAP = 320;
+    const NODE_V_GAP = 135;
+    const START_X = 60;
+    const START_Y = 60;
+
+    const nodes: FlowNode[] = [];
+    const edges: FlowEdge[] = [];
+
+    function positionTree(node: TreeNode, x: number, startY: number) {
+      node.x = x;
+      const totalSpan = node.treeHeight * NODE_V_GAP;
+      node.y = startY + (totalSpan - NODE_V_GAP) / 2;
+
+      nodes.push({
+        id: node.id,
+        type: node.type,
+        label: node.key,
+        sublabel: node.sublabel,
+        x: node.x,
+        y: node.y,
+        status: node.depth === 0 ? 'success' : node.type === 'decision' ? 'active' : 'idle',
+      });
+
+      let currentChildY = startY;
+      node.children.forEach(child => {
+        const childSpan = child.treeHeight * NODE_V_GAP;
+        positionTree(child, x + NODE_H_GAP, currentChildY);
+        edges.push({
+          id: `e-${node.id}-${child.id}`,
+          source: node.id,
+          target: child.id,
+          animated: child.type === 'api' || child.type === 'database',
+        });
+        currentChildY += childSpan;
+      });
+    }
+
+    positionTree(rootTree, START_X, START_Y);
 
     return { nodes, edges };
   } catch {
