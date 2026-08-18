@@ -1,0 +1,55 @@
+{
+  "process": "User Authentication Flow",
+  "steps": [
+    {
+      "id": "start",
+      "type": "start",
+      "name": "User Login Request"
+    },
+    {
+      "id": "email_check",
+      "type": "decision",
+      "name": "Email Exists?"
+    },
+    {
+      "id": "validate_pwd",
+      "type": "process",
+      "name": "Validate Password"
+    },
+    {
+      "id": "pwd_match",
+      "type": "decision",
+      "name": "Password Correct?"
+    },
+    {
+      "id": "check_2fa",
+      "type": "decision",
+      "name": "2FA Enabled?"
+    },
+    {
+      "id": "send_2fa",
+      "type": "process",
+      "name": "Send 2FA Code"
+    },
+    {
+      "id": "verify_2fa",
+      "type": "process",
+      "name": "Verify Code"
+    },
+    {
+      "id": "create_session",
+      "type": "process",
+      "name": "Create Session Token"
+    },
+    {
+      "id": "success",
+      "type": "end",
+      "name": "Login Success"
+    },
+    {
+      "id": "error",
+      "type": "end",
+      "name": "Login Failed"
+    }
+  ]
+}

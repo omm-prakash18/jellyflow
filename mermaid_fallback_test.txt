@@ -1,0 +1,20 @@
+graph TD
+  n0(["JSON"])
+  n1["chat_session"]
+  n2["id: 12345"]
+  n3["messages"]
+  n4["role: user"]
+  n5["content: Hello! Can you help?"]
+
+  n0 --> n1
+  n1 --> n2
+  n1 --> n3
+  n3 --> n4
+  n3 --> n5
+
+  class n0 startEnd
+  class n1,n2,n3,n4,n5 process
+
+  classDef startEnd fill:#cddcd5,stroke:none,color:#4a4a4a;
+  classDef process fill:#eacbb9,stroke:none,color:#4a4a4a;
+  classDef decision fill:#e0cac1,stroke:none,color:#4a4a4a;
