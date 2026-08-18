@@ -2,70 +2,75 @@
    JellyFlow — Haulix-inspired Dark Dashboard UI
    ===================================================== */
 
-@import url("https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Fira+Code:wght@400;500&display=swap");
+@import url("https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Fira+Code:wght@400;500;600&display=swap");
 
 /* ── Tokens ─────────────────────────────────────────── */
 :root, [data-theme="dark"] {
-  /* Backgrounds — stacked dark layers */
-  --bg-app:      #0f0f0f;
-  --bg-sidebar:  #141414;
-  --bg-topbar:   #141414;
-  --bg-panel:    #1a1a1a;
-  --bg-card:     #1e1e1e;
-  --bg-elevated: #242424;
-  --bg-canvas:   #0b0c10;
-  --bg-hover:    rgba(255,255,255,0.04);
-  --bg-active:   rgba(255,255,255,0.07);
+  /* Backgrounds — Glassmorphic dark layers */
+  --bg-app:        #07080c;
+  --bg-sidebar:    rgba(13, 15, 23, 0.75);
+  --bg-topbar:     rgba(13, 15, 23, 0.80);
+  --bg-panel:      rgba(15, 17, 26, 0.70);
+  --bg-card:       rgba(22, 25, 38, 0.80);
+  --bg-elevated:   rgba(28, 32, 48, 0.85);
+  --bg-canvas:     #050609;
+  --bg-hover:      rgba(255,255,255,0.08);
+  --bg-active:     rgba(255,255,255,0.14);
+
+  /* Glassmorphism primitives */
+  --glass-blur:    blur(20px);
+  --glass-border:  1px solid rgba(255, 255, 255, 0.12);
+  --glass-glow:    inset 0 1px 0 rgba(255, 255, 255, 0.15), 0 16px 40px rgba(0, 0, 0, 0.6);
 
   /* Borders */
-  --border-subtle: rgba(255,255,255,0.06);
-  --border-default: rgba(255,255,255,0.09);
-  --border-strong:  rgba(255,255,255,0.14);
+  --border-subtle: rgba(255,255,255,0.08);
+  --border-default: rgba(255,255,255,0.15);
+  --border-strong:  rgba(255,255,255,0.25);
 
   /* Text */
-  --text-primary:   #f0f0f0;
-  --text-secondary: #999;
-  --text-muted:     #555;
-  --text-disabled:  #3a3a3a;
+  --text-primary:   #ffffff;
+  --text-secondary: #94a3b8;
+  --text-muted:     #64748b;
+  --text-disabled:  #334155;
 
-  /* Accent — gold/lime (one strong CTA color) */
+  /* Accent — vibrant lime */
   --accent:         #c8e04a;
-  --accent-dim:     rgba(200, 224, 74, 0.12);
-  --accent-border:  rgba(200, 224, 74, 0.30);
-  --accent-glow:    0 0 20px rgba(200, 224, 74, 0.20);
+  --accent-dim:     rgba(200, 224, 74, 0.15);
+  --accent-border:  rgba(200, 224, 74, 0.40);
+  --accent-glow:    0 0 24px rgba(200, 224, 74, 0.30);
 
   /* Status palette */
-  --status-idle:     #666;
-  --status-idle-bg:  rgba(102,102,102,0.12);
+  --status-idle:     #64748b;
+  --status-idle-bg:  rgba(100,116,139,0.14);
   --status-running:  #f5c842;
-  --status-running-bg: rgba(245,200,66,0.12);
-  --status-ok:       #5cb85c;
-  --status-ok-bg:    rgba(92,184,92,0.12);
-  --status-warn:     #f5a623;
-  --status-warn-bg:  rgba(245,166,35,0.12);
-  --status-error:    #e05252;
-  --status-error-bg: rgba(224,82,82,0.12);
+  --status-running-bg: rgba(245,200,66,0.14);
+  --status-ok:       #10b981;
+  --status-ok-bg:    rgba(16,185,129,0.14);
+  --status-warn:     #f59e0b;
+  --status-warn-bg:  rgba(245,158,11,0.14);
+  --status-error:    #ef4444;
+  --status-error-bg: rgba(239,68,68,0.14);
 
   /* Shadows */
-  --shadow-sm: 0 1px 3px rgba(0,0,0,0.4);
-  --shadow-md: 0 4px 16px rgba(0,0,0,0.5);
-  --shadow-lg: 0 8px 32px rgba(0,0,0,0.6);
+  --shadow-sm: 0 2px 6px rgba(0,0,0,0.3);
+  --shadow-md: 0 6px 20px rgba(0,0,0,0.5);
+  --shadow-lg: 0 12px 40px rgba(0,0,0,0.7);
 
   /* Layout */
   --sidebar-width: 48px;
-  --topbar-height: 52px;
+  --topbar-height: 54px;
   --page-header-height: 80px;
   --tabbar-height: 40px;
-  --panel-header-height: 44px;
+  --panel-header-height: 46px;
 
   /* Radii */
-  --r-sm: 5px;
-  --r-md: 8px;
-  --r-lg: 12px;
+  --r-sm: 6px;
+  --r-md: 10px;
+  --r-lg: 16px;
 
-  font-family: "Inter", system-ui, sans-serif;
-  font-size: 13px;
-  line-height: 1.5;
+  font-family: "Plus Jakarta Sans", system-ui, sans-serif;
+  font-size: 13.5px;
+  line-height: 1.55;
   font-weight: 400;
   color: var(--text-primary);
   color-scheme: dark;
