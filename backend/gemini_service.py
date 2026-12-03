@@ -1,4 +1,5 @@
 import os
+import re
 import requests
 from typing import List, Tuple
 from pathlib import Path
@@ -11,7 +12,7 @@ load_dotenv(dotenv_path=env_path)
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 _key_ok = bool(GEMINI_API_KEY and GEMINI_API_KEY not in ("", "your_google_gemini_api_key_here"))
-print(f"[JellyFlow] GEMINI_API_KEY loaded: {'YES' if _key_ok else 'NO — MISSING!'}")
+print(f"[JellyFlow] GEMINI_API_KEY loaded: {'YES' if _key_ok else 'NO (using local fallback renderer)'}")
 
 SYSTEM_PROMPT = """You are a strict sequence-to-sequence translator.
 You will receive a structured list of JSON key-value node relationships.
@@ -49,7 +50,7 @@ def generate_mermaid_from_nodes(nodes: List[Tuple[str, str, str, any, int, str]]
     for model in candidate_models:
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{model}:generateContent?key={GEMINI_API_KEY}"
+            f"{model}:generateContent"
         )
 
         payload = {
@@ -61,7 +62,8 @@ def generate_mermaid_from_nodes(nodes: List[Tuple[str, str, str, any, int, str]]
             response = requests.post(
                 url,
                 json=payload,
-                headers={"Content-Type": "application/json"},
+                # Key goes in a header, not the URL, so it cannot leak via logs / exception text.
+                headers={"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY or ""},
                 timeout=3,
             )
             print(f"[Gemini] Status for {model}: {response.status_code}", file=sys.stderr, flush=True)
@@ -85,9 +87,14 @@ def generate_mermaid_from_nodes(nodes: List[Tuple[str, str, str, any, int, str]]
                         if text.lower().startswith("mermaid"):
                             text = text[len("mermaid"):].strip()
 
-                        if not text.startswith("graph"):
+                        if not text.startswith(("graph", "flowchart")):
                             text = "graph TD\n" + text
 
+                        # LLM output is untrusted: drop click handlers / init directives / raw HTML lines.
+                        text = "\n".join(
+                            line for line in text.splitlines()
+                            if not re.match(r"\s*(click\s|%%\{|<)", line, re.IGNORECASE)
+                        )
                         print(f"[Gemini] Returning {len(text)} chars", file=sys.stderr, flush=True)
                         return text
             elif response.status_code in (404, 400, 401, 403):
@@ -101,41 +108,56 @@ def generate_mermaid_from_nodes(nodes: List[Tuple[str, str, str, any, int, str]]
         except requests.Timeout:
             print(f"[Gemini] Request to {model} timed out", file=sys.stderr, flush=True)
         except Exception as e:
-            print(f"[Gemini] Exception calling {model}: {e}", file=sys.stderr, flush=True)
+            print(f"[Gemini] Exception calling {model}: {type(e).__name__}", file=sys.stderr, flush=True)
 
     print("[Gemini] API calls exhausted or failed — using fallback renderer", file=sys.stderr, flush=True)
     return _generate_fallback_mermaid(nodes)
 
 
+_MERMAID_ESCAPES = {
+    "&": "#amp;", "<": "#lt;", ">": "#gt;", '"': "#quot;", "#": "#35;",
+    "{": "#123;", "}": "#125;", "[": "#91;", "]": "#93;", "|": "#124;", "`": "#96;",
+}
+
+
+def _escape_mermaid(text: str) -> str:
+    """Encode characters that could break out of a quoted Mermaid label or inject markup."""
+    return "".join(_MERMAID_ESCAPES.get(ch, ch) for ch in text)
+
+
 def _sanitize_label(value: object, max_len: int = 50) -> str:
-    """Safely format and word-wrap text for Mermaid HTML node labels."""
+    """Safely format and word-wrap text for Mermaid node labels."""
     if value is None:
         return ""
-    text = str(value)
-    text = text.replace('"', "“").replace("'", "’").replace("\\", "/")
-    text = text.replace("\n", " ").replace("\r", "")
+    text = str(value).replace("\r", "").replace("\n", " ").replace("\\", "/")
+    # Truncate *before* wrapping/escaping so we never cut an entity or <br/> in half.
+    if len(text) > max_len:
+        text = text[:max_len].rstrip() + "…"
 
-    # Auto-wrap words at ~25 chars using <br/> for clean sizing
-    words = text.split(" ")
-    lines = []
-    curr = []
+    lines: List[str] = []
+    curr: List[str] = []
     curr_len = 0
-
-    for w in words:
-        if curr_len + len(w) > 25:
+    for w in text.split(" "):
+        if curr and curr_len + len(w) > 25:
             lines.append(" ".join(curr))
-            curr = [w]
-            curr_len = len(w)
+            curr, curr_len = [w], len(w) + 1
         else:
             curr.append(w)
             curr_len += len(w) + 1
     if curr:
         lines.append(" ".join(curr))
+    return "<br/>".join(_escape_mermaid(line) for line in lines)
 
-    wrapped = "<br/>".join(lines)
-    if len(text) > max_len:
-        wrapped = wrapped[:max_len] + "…"
-    return wrapped
+
+_DECISION_WORDS = {"if", "when", "should", "yes", "no", "condition", "decision", "flag", "enabled", "active"}
+
+
+def _is_decision(name: str, d_type: str) -> bool:
+    """Whole-word match (previously substring: 'notification' matched 'no', 'verified' matched 'if')."""
+    if d_type == "bool":
+        return True
+    words = re.split(r"[^a-z0-9]+", re.sub(r"([a-z])([A-Z])", r"\1_\2", name).lower())
+    return any(w in _DECISION_WORDS for w in words)
 
 
 def _generate_fallback_mermaid(nodes: List[Tuple[str, str, str, any, int, str]]) -> str:
@@ -176,10 +198,7 @@ def _generate_fallback_mermaid(nodes: List[Tuple[str, str, str, any, int, str]])
 
         child_label = f"{name}: {value}" if value is not None else name
 
-        is_decision = d_type == "bool" or any(
-            kw in name.lower()
-            for kw in ("if", "when", "should", "yes", "no", "condition", "decision", "flag", "enabled", "active")
-        )
+        is_decision = _is_decision(name, d_type)
         child_shape = "diamond" if is_decision else "rect"
         child_class = "decision" if is_decision else "process"
 

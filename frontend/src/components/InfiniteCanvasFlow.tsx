@@ -1,616 +1,419 @@
-import React, { useState, useRef, useEffect, useCallback } from 'react';
+import React, { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo } from 'react';
 import {
   ZoomIn, ZoomOut, RotateCcw, Move, Maximize2, Minimize2, Focus,
-  PlayCircle, CheckCircle2, AlertTriangle, Layers, Cpu, Database
+  PlayCircle, CheckCircle2, AlertTriangle, Layers, Cpu, Database, X, Copy, GitBranch,
 } from 'lucide-react';
-
-export interface FlowNode {
-  id: string;
-  type?: 'start' | 'process' | 'decision' | 'end' | 'api' | 'database' | string;
-  label: string;
-  sublabel?: string;
-  x: number;
-  y: number;
-  width?: number;
-  height?: number;
-  status?: 'active' | 'success' | 'warning' | 'idle';
-  data?: Record<string, any>;
-}
-
-export interface FlowEdge {
-  id: string;
-  source: string;
-  target: string;
-  label?: string;
-  animated?: boolean;
-}
-
-export interface FlowData {
-  nodes: FlowNode[];
-  edges: FlowEdge[];
-}
+import {
+  jsonToFlow, flowBounds, fitToView, zoomAt,
+  NODE_WIDTH, NODE_HEIGHT, type FlowNode,
+} from '../lib/flow';
 
 interface InfiniteCanvasFlowProps {
-  data?: FlowData;
-  jsonInput?: string;
+  jsonInput: string;
+  onToast?: (msg: string, type?: 'success' | 'error') => void;
 }
 
-const DEFAULT_FLOW_DATA: FlowData = {
-  nodes: [
-    { id: '1', type: 'start', label: 'HTTP Request', sublabel: 'POST /generate-flow', x: 80, y: 180, status: 'success' },
-    { id: '2', type: 'process', label: 'Validate JSON', sublabel: 'Payload Size Check', x: 340, y: 180, status: 'success' },
-    { id: '3', type: 'decision', label: 'Is Valid JSON?', sublabel: 'Syntax Verification', x: 600, y: 180, status: 'active' },
-    { id: '4', type: 'api', label: 'Gemini LLM Parser', sublabel: 'Generates Mermaid Graph', x: 880, y: 100, status: 'active' },
-    { id: '5', type: 'process', label: 'Fallback Engine', sublabel: 'Local AST Graphing', x: 880, y: 280, status: 'idle' },
-    { id: '6', type: 'database', label: 'State & Job Store', sublabel: 'JOBS[job_id] Updated', x: 1160, y: 180, status: 'success' },
-    { id: '7', type: 'end', label: 'Render Flowchart', sublabel: 'SVG Canvas Rendered', x: 1420, y: 180, status: 'success' },
-  ],
-  edges: [
-    { id: 'e1-2', source: '1', target: '2', animated: true },
-    { id: 'e2-3', source: '2', target: '3' },
-    { id: 'e3-4', source: '3', target: '4', label: 'Yes (Valid)' },
-    { id: 'e3-5', source: '3', target: '5', label: 'API Fallback' },
-    { id: 'e4-6', source: '4', target: '6', animated: true },
-    { id: 'e5-6', source: '5', target: '6' },
-    { id: 'e6-7', source: '6', target: '7', animated: true },
-  ],
+type View = { scale: number; x: number; y: number };
+
+const MIN_SCALE = 0.1;
+const MAX_SCALE = 4;
+const DRAG_THRESHOLD = 4;
+
+const TYPE_ICON: Record<string, React.ReactNode> = {
+  start: <PlayCircle size={14} className="node-icon node-icon-start" aria-hidden />,
+  api: <Cpu size={14} className="node-icon node-icon-api" aria-hidden />,
+  database: <Database size={14} className="node-icon node-icon-database" aria-hidden />,
+  decision: <AlertTriangle size={14} className="node-icon node-icon-decision" aria-hidden />,
+  end: <CheckCircle2 size={14} className="node-icon node-icon-end" aria-hidden />,
 };
+const typeIcon = (type?: string) => TYPE_ICON[type ?? ''] ?? <Layers size={14} className="node-icon" aria-hidden />;
 
-const NODE_WIDTH = 240;
-const NODE_HEIGHT = 85;
-
-export function parseArbitraryJsonToFlow(jsonStr: string): FlowData {
-  if (!jsonStr || !jsonStr.trim()) return DEFAULT_FLOW_DATA;
-
-  try {
-    const data = JSON.parse(jsonStr);
-    if (!data || typeof data !== 'object') return DEFAULT_FLOW_DATA;
-
-    // 1. Check if explicit nodes & edges structure is provided
-    if (Array.isArray(data.nodes) && data.nodes.length > 0) {
-      return {
-        nodes: data.nodes.map((n: any, idx: number) => ({
-          id: String(n.id || `node-${idx}`),
-          type: n.type || 'process',
-          label: String(n.label || n.name || `Node ${idx + 1}`),
-          sublabel: n.sublabel || (n.value !== undefined ? String(n.value) : undefined),
-          x: typeof n.x === 'number' ? n.x : 100 + (idx % 4) * 260,
-          y: typeof n.y === 'number' ? n.y : 100 + Math.floor(idx / 4) * 160,
-          status: n.status,
-        })),
-        edges: Array.isArray(data.edges) ? data.edges.map((e: any, idx: number) => ({
-          id: String(e.id || `edge-${idx}`),
-          source: String(e.source),
-          target: String(e.target),
-          label: e.label,
-          animated: e.animated,
-        })) : [],
-      };
-    }
-
-    // 2. Tree structure & clean subtree height layout
-    interface TreeNode {
-      id: string;
-      key: string;
-      value: any;
-      type: string;
-      sublabel?: string;
-      depth: number;
-      children: TreeNode[];
-      x: number;
-      y: number;
-      treeHeight: number;
-    }
-
-    function createTree(val: any, keyName: string, parentPath: string, depth: number): TreeNode {
-      const currentPath = parentPath ? `${parentPath}.${keyName}` : keyName;
-      let nodeType = 'process';
-      let sublabel: string | undefined = undefined;
-      const children: TreeNode[] = [];
-
-      if (val === null || val === undefined) {
-        nodeType = 'process';
-        sublabel = 'null';
-      } else if (typeof val !== 'object') {
-        const isBool = typeof val === 'boolean';
-        nodeType = isBool ? 'decision' : typeof val === 'number' ? 'api' : 'process';
-        sublabel = String(val);
-      } else if (Array.isArray(val)) {
-        nodeType = 'database';
-        sublabel = `Array [${val.length} items]`;
-        if (depth < 5) {
-          val.forEach((item, idx) => {
-            children.push(createTree(item, `[${idx}]`, currentPath, depth + 1));
-          });
-        }
-      } else {
-        nodeType = depth === 0 ? 'start' : 'process';
-        sublabel = `Object {${Object.keys(val).length} keys}`;
-        if (depth < 5) {
-          Object.entries(val).forEach(([k, v]) => {
-            children.push(createTree(v, k, currentPath, depth + 1));
-          });
-        }
-      }
-
-      return {
-        id: currentPath,
-        key: keyName,
-        value: val,
-        type: nodeType,
-        sublabel,
-        depth,
-        children,
-        x: 0,
-        y: 0,
-        treeHeight: 1,
-      };
-    }
-
-    const rootLabel = Array.isArray(data) ? 'JSON Array' : 'JSON Root';
-    const rootTree = createTree(data, rootLabel, '', 0);
-
-    // Calculate subtree heights for clean vertical spacing
-    function calcTreeHeight(node: TreeNode): number {
-      if (node.children.length === 0) {
-        node.treeHeight = 1;
-        return 1;
-      }
-      let h = 0;
-      node.children.forEach(child => {
-        h += calcTreeHeight(child);
-      });
-      node.treeHeight = Math.max(h, 1);
-      return node.treeHeight;
-    }
-
-    calcTreeHeight(rootTree);
-
-    // Assign positions cleanly without line overlaps
-    const NODE_H_GAP = 320;
-    const NODE_V_GAP = 135;
-    const START_X = 60;
-    const START_Y = 60;
-
-    const nodes: FlowNode[] = [];
-    const edges: FlowEdge[] = [];
-
-    function positionTree(node: TreeNode, x: number, startY: number) {
-      node.x = x;
-      const totalSpan = node.treeHeight * NODE_V_GAP;
-      node.y = startY + (totalSpan - NODE_V_GAP) / 2;
-
-      nodes.push({
-        id: node.id,
-        type: node.type,
-        label: node.key,
-        sublabel: node.sublabel,
-        x: node.x,
-        y: node.y,
-        status: node.depth === 0 ? 'success' : node.type === 'decision' ? 'active' : 'idle',
-      });
-
-      let currentChildY = startY;
-      node.children.forEach(child => {
-        const childSpan = child.treeHeight * NODE_V_GAP;
-        positionTree(child, x + NODE_H_GAP, currentChildY);
-        edges.push({
-          id: `e-${node.id}-${child.id}`,
-          source: node.id,
-          target: child.id,
-          animated: child.type === 'api' || child.type === 'database',
-        });
-        currentChildY += childSpan;
-      });
-    }
-
-    positionTree(rootTree, START_X, START_Y);
-
-    return { nodes, edges };
-  } catch {
-    return DEFAULT_FLOW_DATA;
-  }
-}
-
-export default function InfiniteCanvasFlow({ data, jsonInput }: InfiniteCanvasFlowProps) {
+export default function InfiniteCanvasFlow({ jsonInput, onToast }: InfiniteCanvasFlowProps) {
   const containerRef = useRef<HTMLDivElement>(null);
-  
-  // Parse or compute nodes and edges
-  const [flowData, setFlowData] = useState<FlowData>(() => data || DEFAULT_FLOW_DATA);
+  const flow = useMemo(() => jsonToFlow(jsonInput), [jsonInput]);
 
-  // Transform state
-  const [pan, setPan] = useState({ x: 40, y: 40 });
-  const [scale, setScale] = useState(1);
+  // User-dragged positions override the computed layout (parent remounts us via `key` on new input).
+  const [moved, setMoved] = useState<Record<string, { x: number; y: number }>>({});
+  const nodes = useMemo(
+    () => flow.nodes.map(n => (moved[n.id] ? { ...n, ...moved[n.id] } : n)),
+    [flow.nodes, moved],
+  );
+  const nodeMap = useMemo(() => new Map(nodes.map(n => [n.id, n])), [nodes]);
 
-  // Interaction states
+  const [view, setView] = useState<View>({ scale: 1, x: 40, y: 40 });
+  const viewRef = useRef(view);
+  useLayoutEffect(() => { viewRef.current = view; }, [view]);
+  const [animate, setAnimate] = useState(false);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [hoverId, setHoverId] = useState<string | null>(null);
   const [isPanning, setIsPanning] = useState(false);
-  const [startPan, setStartPan] = useState({ x: 0, y: 0 });
-  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
-  const [draggingNodeId, setDraggingNodeId] = useState<string | null>(null);
-  const [nodeOffset, setNodeOffset] = useState({ x: 0, y: 0 });
   const [isFullscreen, setIsFullscreen] = useState(false);
 
-  // Update nodes from jsonInput prop if provided
+  const selected = selectedId ? nodeMap.get(selectedId) ?? null : null;
+  const focusId = hoverId ?? selectedId;
+
+  /* ── View helpers ─────────────────────────────────────── */
+  const animateTo = useCallback((next: View | ((v: View) => View)) => {
+    setAnimate(true);
+    setView(next);
+    window.setTimeout(() => setAnimate(false), 260);
+  }, []);
+
+  const fit = useCallback((smooth = true) => {
+    const el = containerRef.current;
+    const b = flowBounds(nodes);
+    if (!el || !b) return;
+    const next = fitToView(b, { width: el.clientWidth, height: el.clientHeight }, { maxScale: 1.1 });
+    if (smooth) animateTo(next); else setView(next);
+  }, [nodes, animateTo]);
+
+  const zoomBy = useCallback((factor: number) => {
+    const el = containerRef.current;
+    if (!el) return;
+    animateTo(v => zoomAt(v, factor, { x: el.clientWidth / 2, y: el.clientHeight / 2 }, { min: MIN_SCALE, max: MAX_SCALE }));
+  }, [animateTo]);
+
+  const resetView = useCallback(() => animateTo({ scale: 1, x: 40, y: 40 }), [animateTo]);
+
+  // Fit the whole graph on first paint (and when the graph itself changes).
+  const fitRef = useRef(fit);
+  useLayoutEffect(() => { fitRef.current = fit; }, [fit]);
   useEffect(() => {
-    if (jsonInput) {
-      const parsedFlow = parseArbitraryJsonToFlow(jsonInput);
-      setFlowData(parsedFlow);
-    }
-  }, [jsonInput]);
+    const raf = requestAnimationFrame(() => fitRef.current(false));
+    return () => cancelAnimationFrame(raf);
+  }, [flow]);
 
-  /* ── 1. Pointer-Centered Mouse Wheel Zooming ──────────── */
-  const handleWheel = useCallback((e: React.WheelEvent) => {
-    e.preventDefault();
-    if (!containerRef.current) return;
+  // Re-fit once when entering/leaving fullscreen so the graph uses the new space.
+  useEffect(() => {
+    const raf = requestAnimationFrame(() => fitRef.current(true));
+    return () => cancelAnimationFrame(raf);
+  }, [isFullscreen]);
 
-    const rect = containerRef.current.getBoundingClientRect();
-    const mouseX = e.clientX - rect.left;
-    const mouseY = e.clientY - rect.top;
+  /* ── Wheel zoom: React's onWheel is passive, so attach a native listener ── */
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const rect = el.getBoundingClientRect();
+      const point = { x: e.clientX - rect.left, y: e.clientY - rect.top };
+      if (e.ctrlKey || e.metaKey || Math.abs(e.deltaY) >= Math.abs(e.deltaX)) {
+        // Pinch-to-zoom on trackpads arrives as ctrl+wheel with small deltas.
+        const factor = Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0015));
+        setView(v => zoomAt(v, factor, point, { min: MIN_SCALE, max: MAX_SCALE }));
+      } else {
+        setView(v => ({ ...v, x: v.x - e.deltaX, y: v.y - e.deltaY }));
+      }
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, []);
 
-    const zoomFactor = e.deltaY < 0 ? 1.12 : 0.88;
-    const minScale = 0.2;
-    const maxScale = 5;
-    const newScale = Math.min(Math.max(scale * zoomFactor, minScale), maxScale);
+  /* ── Pointer interactions (mouse, pen and touch) ──────── */
+  const pointers = useRef(new Map<number, { x: number; y: number }>());
+  const gesture = useRef<
+    | { kind: 'pan'; startX: number; startY: number; viewX: number; viewY: number; moved: boolean }
+    | { kind: 'node'; id: string; offsetX: number; offsetY: number; startX: number; startY: number; moved: boolean }
+    | { kind: 'pinch'; dist: number; scale: number }
+    | null
+  >(null);
 
-    if (newScale === scale) return;
-
-    // Adjust pan so the point under the mouse cursor remains static
-    const newPanX = mouseX - (mouseX - pan.x) * (newScale / scale);
-    const newPanY = mouseY - (mouseY - pan.y) * (newScale / scale);
-
-    setScale(newScale);
-    setPan({ x: newPanX, y: newPanY });
-  }, [scale, pan]);
-
-  /* ── 2. Canvas Panning Interaction ───────────────────── */
-  const handleMouseDown = (e: React.MouseEvent) => {
-    // Only pan if clicking canvas background (not on node)
-    if ((e.target as HTMLElement).closest('.canvas-node')) return;
-    setIsPanning(true);
-    setStartPan({ x: e.clientX - pan.x, y: e.clientY - pan.y });
-    setSelectedNodeId(null);
+  const toCanvas = (clientX: number, clientY: number) => {
+    const rect = containerRef.current!.getBoundingClientRect();
+    const v = viewRef.current;
+    return { x: (clientX - rect.left - v.x) / v.scale, y: (clientY - rect.top - v.y) / v.scale };
   };
 
-  const handleMouseMove = (e: React.MouseEvent) => {
-    if (isPanning) {
-      setPan({
-        x: e.clientX - startPan.x,
-        y: e.clientY - startPan.y,
-      });
-    } else if (draggingNodeId) {
-      // Move dragged node
-      const mouseX = (e.clientX - (containerRef.current?.getBoundingClientRect().left || 0) - pan.x) / scale;
-      const mouseY = (e.clientY - (containerRef.current?.getBoundingClientRect().top || 0) - pan.y) / scale;
+  const onPointerDown = (e: React.PointerEvent) => {
+    if ((e.target as HTMLElement).closest('.canvas-ui')) return; // dock, details panel
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    try { containerRef.current?.setPointerCapture(e.pointerId); } catch { /* synthetic / already released pointer */ }
+    pointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
-      setFlowData(prev => ({
-        ...prev,
-        nodes: prev.nodes.map(n =>
-          n.id === draggingNodeId
-            ? { ...n, x: mouseX - nodeOffset.x, y: mouseY - nodeOffset.y }
-            : n
-        ),
-      }));
+    if (pointers.current.size === 2) {
+      const [a, b] = [...pointers.current.values()];
+      gesture.current = { kind: 'pinch', dist: Math.hypot(a.x - b.x, a.y - b.y), scale: viewRef.current.scale };
+      setIsPanning(false);
+      return;
+    }
+
+    const nodeEl = (e.target as HTMLElement).closest<HTMLElement>('[data-node-id]');
+    if (nodeEl) {
+      const id = nodeEl.dataset.nodeId!;
+      const n = nodeMap.get(id);
+      if (!n) return;
+      const p = toCanvas(e.clientX, e.clientY);
+      gesture.current = { kind: 'node', id, offsetX: p.x - n.x, offsetY: p.y - n.y, startX: e.clientX, startY: e.clientY, moved: false };
+    } else {
+      gesture.current = { kind: 'pan', startX: e.clientX, startY: e.clientY, viewX: viewRef.current.x, viewY: viewRef.current.y, moved: false };
+      setIsPanning(true);
     }
   };
 
-  const handleMouseUp = () => {
+  const onPointerMove = (e: React.PointerEvent) => {
+    if (!pointers.current.has(e.pointerId)) return;
+    pointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    const g = gesture.current;
+    if (!g) return;
+
+    if (g.kind === 'pinch' && pointers.current.size >= 2) {
+      const [a, b] = [...pointers.current.values()];
+      const rect = containerRef.current!.getBoundingClientRect();
+      const mid = { x: (a.x + b.x) / 2 - rect.left, y: (a.y + b.y) / 2 - rect.top };
+      const target = g.scale * (Math.hypot(a.x - b.x, a.y - b.y) / Math.max(g.dist, 1));
+      setView(v => zoomAt(v, target / v.scale, mid, { min: MIN_SCALE, max: MAX_SCALE }));
+    } else if (g.kind === 'pan') {
+      const dx = e.clientX - g.startX, dy = e.clientY - g.startY;
+      if (!g.moved && Math.hypot(dx, dy) < DRAG_THRESHOLD) return;
+      g.moved = true;
+      setView(v => ({ ...v, x: g.viewX + dx, y: g.viewY + dy }));
+    } else if (g.kind === 'node') {
+      if (!g.moved && Math.hypot(e.clientX - g.startX, e.clientY - g.startY) < DRAG_THRESHOLD) return;
+      g.moved = true;
+      const p = toCanvas(e.clientX, e.clientY);
+      setMoved(m => ({ ...m, [g.id]: { x: p.x - g.offsetX, y: p.y - g.offsetY } }));
+    }
+  };
+
+  const onPointerUp = (e: React.PointerEvent) => {
+    pointers.current.delete(e.pointerId);
+    const g = gesture.current;
+    if (g && pointers.current.size === 0) {
+      if (g.kind === 'node' && !g.moved) setSelectedId(id => (id === g.id ? null : g.id));
+      if (g.kind === 'pan' && !g.moved) setSelectedId(null);
+      gesture.current = null;
+    } else if (g?.kind === 'pinch' && pointers.current.size === 1) {
+      gesture.current = null; // lift one finger: stop gesture, avoid a jump
+    }
     setIsPanning(false);
-    setDraggingNodeId(null);
   };
 
-  /* ── 3. Double-Click Reset ────────────────────────────── */
-  const handleDoubleClick = (e: React.MouseEvent) => {
-    if ((e.target as HTMLElement).closest('.canvas-node')) return;
-    setPan({ x: 60, y: 60 });
-    setScale(1);
+  const onDoubleClick = (e: React.MouseEvent) => {
+    if ((e.target as HTMLElement).closest('.canvas-ui, [data-node-id]')) return;
+    fit();
   };
 
-  /* ── Node Dragging Setup ─────────────────────────────── */
-  const handleNodeMouseDown = (e: React.MouseEvent, nodeId: string, nodeX: number, nodeY: number) => {
-    e.stopPropagation();
-    setSelectedNodeId(nodeId);
-    setDraggingNodeId(nodeId);
-    
-    if (!containerRef.current) return;
-    const rect = containerRef.current.getBoundingClientRect();
-    const mouseCanvasX = (e.clientX - rect.left - pan.x) / scale;
-    const mouseCanvasY = (e.clientY - rect.top - pan.y) / scale;
-
-    setNodeOffset({
-      x: mouseCanvasX - nodeX,
-      y: mouseCanvasY - nodeY,
-    });
-  };
-
-  /* ── Reset / Center Helper ───────────────────────────── */
-  const resetView = () => {
-    setPan({ x: 60, y: 60 });
-    setScale(1);
-  };
-
-  const centerDiagram = () => {
-    if (!flowData.nodes.length || !containerRef.current) return;
-    const minX = Math.min(...flowData.nodes.map(n => n.x));
-    const maxX = Math.max(...flowData.nodes.map(n => n.x + NODE_WIDTH));
-    const minY = Math.min(...flowData.nodes.map(n => n.y));
-    const maxY = Math.max(...flowData.nodes.map(n => n.y + NODE_HEIGHT));
-
-    const diagWidth = maxX - minX;
-    const diagHeight = maxY - minY;
-
-    const rect = containerRef.current.getBoundingClientRect();
-    const fitScale = Math.min((rect.width - 100) / diagWidth, (rect.height - 100) / diagHeight, 1.5);
-    
-    const targetScale = Math.max(fitScale, 0.4);
-    const targetPanX = (rect.width - diagWidth * targetScale) / 2 - minX * targetScale;
-    const targetPanY = (rect.height - diagHeight * targetScale) / 2 - minY * targetScale;
-
-    setScale(targetScale);
-    setPan({ x: targetPanX, y: targetPanY });
-  };
-
-  // Node position map for rendering edges
-  const nodeMap = new Map(flowData.nodes.map(n => [n.id, n]));
-
-  // Icon helper by type
-  const getTypeIcon = (type?: string) => {
-    switch (type) {
-      case 'start': return <PlayCircle size={14} style={{ color: '#10b981' }} />;
-      case 'api': return <Cpu size={14} style={{ color: '#00d4ff' }} />;
-      case 'database': return <Database size={14} style={{ color: '#f59e0b' }} />;
-      case 'decision': return <AlertTriangle size={14} style={{ color: '#c084fc' }} />;
-      case 'end': return <CheckCircle2 size={14} style={{ color: '#f43f5e' }} />;
-      default: return <Layers size={14} style={{ color: '#c8e04a' }} />;
+  /* ── Keyboard shortcuts (canvas must have focus) ──────── */
+  const onKeyDown = (e: React.KeyboardEvent) => {
+    if ((e.target as HTMLElement).closest('.canvas-details')) return;
+    const PAN = e.shiftKey ? 160 : 60;
+    const k = e.key;
+    let handled = true;
+    if (k === '+' || k === '=') zoomBy(1.2);
+    else if (k === '-' || k === '_') zoomBy(1 / 1.2);
+    else if (k === '0') resetView();
+    else if (k === 'f' || k === 'F') fit();
+    else if (k === 'ArrowLeft') animateTo(v => ({ ...v, x: v.x + PAN }));
+    else if (k === 'ArrowRight') animateTo(v => ({ ...v, x: v.x - PAN }));
+    else if (k === 'ArrowUp') animateTo(v => ({ ...v, y: v.y + PAN }));
+    else if (k === 'ArrowDown') animateTo(v => ({ ...v, y: v.y - PAN }));
+    else if (k === 'Escape') {
+      if (selectedId) setSelectedId(null);
+      else if (isFullscreen) setIsFullscreen(false);
+      else handled = false;
+    } else if ((k === 'Enter' || k === ' ') && (e.target as HTMLElement).dataset.nodeId) {
+      const id = (e.target as HTMLElement).dataset.nodeId!;
+      setSelectedId(cur => (cur === id ? null : id));
+    } else handled = false;
+    if (handled) {
+      e.preventDefault();
+      e.stopPropagation();
     }
   };
+
+  const centerOn = (n: FlowNode) => {
+    const el = containerRef.current;
+    if (!el) return;
+    animateTo(v => ({
+      ...v,
+      x: el.clientWidth / 2 - (n.x + NODE_WIDTH / 2) * v.scale,
+      y: el.clientHeight / 2 - (n.y + NODE_HEIGHT / 2) * v.scale,
+    }));
+  };
+
+  const copyPath = (path?: string) => {
+    if (!path) return;
+    navigator.clipboard?.writeText(path).then(
+      () => onToast?.('✓ Path copied'),
+      () => onToast?.('Clipboard unavailable', 'error'),
+    );
+  };
+
+  const { parents, childCounts } = useMemo(() => {
+    const parents = new Map<string, Set<string>>();
+    const childCounts = new Map<string, number>();
+    for (const e of flow.edges) {
+      if (!parents.has(e.target)) parents.set(e.target, new Set());
+      parents.get(e.target)!.add(e.source);
+      childCounts.set(e.source, (childCounts.get(e.source) ?? 0) + 1);
+    }
+    return { parents, childCounts };
+  }, [flow.edges]);
+  const childCount = (id: string) => childCounts.get(id) ?? 0;
+  const linked = (a: string, b: string) => !!parents.get(a)?.has(b) || !!parents.get(b)?.has(a);
+
+  const gridSize = 24 * view.scale;
 
   return (
     <div
       ref={containerRef}
-      className={`infinite-canvas-viewport ${isFullscreen ? 'fullscreen-active' : ''}`}
-      onWheel={handleWheel}
-      onMouseDown={handleMouseDown}
-      onMouseMove={handleMouseMove}
-      onMouseUp={handleMouseUp}
-      onMouseLeave={handleMouseUp}
-      onDoubleClick={handleDoubleClick}
-      style={{
-        width: '100%',
-        height: '100%',
-        position: 'relative',
-        overflow: 'hidden',
-        cursor: isPanning ? 'grabbing' : 'grab',
-        userSelect: 'none',
-      }}
+      className={`infinite-canvas-viewport${isFullscreen ? ' fullscreen-active' : ''}${isPanning ? ' panning' : ''}`}
+      tabIndex={0}
+      role="application"
+      aria-label="Interactive flowchart canvas. Use plus and minus to zoom, arrow keys to pan, F to fit, Tab to move between nodes."
+      onPointerDown={onPointerDown}
+      onPointerMove={onPointerMove}
+      onPointerUp={onPointerUp}
+      onPointerCancel={onPointerUp}
+      onDoubleClick={onDoubleClick}
+      onKeyDown={onKeyDown}
     >
-      {/* ── Background Grid Pattern ─────────────────────── */}
       <div
         className="canvas-bg-grid"
-        style={{
-          position: 'absolute',
-          inset: 0,
-          backgroundImage: 'radial-gradient(rgba(255, 255, 255, 0.12) 1px, transparent 1px)',
-          backgroundPosition: `${pan.x}px ${pan.y}px`,
-          backgroundSize: `${24 * scale}px ${24 * scale}px`,
-          pointerEvents: 'none',
-        }}
+        style={{ backgroundPosition: `${view.x}px ${view.y}px`, backgroundSize: `${gridSize}px ${gridSize}px` }}
       />
 
-      {/* ── Transformable Inner Canvas ───────────────────── */}
-      <div
-        className="infinite-canvas-content"
-        style={{
-          transform: `translate(${pan.x}px, ${pan.y}px) scale(${scale})`,
-          transformOrigin: '0 0',
-          position: 'absolute',
-          inset: 0,
-          pointerEvents: 'none',
-        }}
-      >
-        {/* ── SVG Edge Overlay ──────────────────────────── */}
-        <svg
-          className="canvas-svg-layer"
-          style={{
-            position: 'absolute',
-            width: 5000,
-            height: 5000,
-            top: 0,
-            left: 0,
-            overflow: 'visible',
-            pointerEvents: 'none',
-          }}
+      {nodes.length === 0 ? (
+        <div className="empty-state canvas-empty">
+          <div className="empty-state-box"><GitBranch size={22} /></div>
+          <div className="empty-state-title">Nothing to draw</div>
+          <div className="empty-state-hint">The JSON is empty or has no structure to visualise.</div>
+        </div>
+      ) : (
+        <div
+          className={`infinite-canvas-content${animate ? ' animating' : ''}`}
+          style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.scale})` }}
         >
-          <defs>
-            <marker
-              id="ic-arrowhead"
-              markerWidth="10"
-              markerHeight="7"
-              refX="9"
-              refY="3.5"
-              orient="auto"
-            >
-              <polygon points="0 0, 10 3.5, 0 7" fill="rgba(200, 224, 74, 0.75)" />
-            </marker>
-            <marker
-              id="ic-arrowhead-selected"
-              markerWidth="10"
-              markerHeight="7"
-              refX="9"
-              refY="3.5"
-              orient="auto"
-            >
-              <polygon points="0 0, 10 3.5, 0 7" fill="#c8e04a" />
-            </marker>
-            <linearGradient id="ic-edge-gradient" x1="0%" y1="0%" x2="100%" y2="0%">
-              <stop offset="0%" stopColor="rgba(200, 224, 74, 0.6)" />
-              <stop offset="100%" stopColor="rgba(0, 212, 255, 0.7)" />
-            </linearGradient>
-          </defs>
+          <svg className="canvas-svg-layer" aria-hidden>
+            <defs>
+              <marker id="ic-arrowhead" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+                <polygon points="0 0, 10 3.5, 0 7" className="edge-arrow" />
+              </marker>
+              <marker id="ic-arrowhead-selected" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+                <polygon points="0 0, 10 3.5, 0 7" className="edge-arrow-active" />
+              </marker>
+              <linearGradient id="ic-edge-gradient" x1="0%" y1="0%" x2="100%" y2="0%">
+                <stop offset="0%" stopColor="var(--accent)" stopOpacity="0.8" />
+                <stop offset="100%" stopColor="#00d4ff" stopOpacity="0.8" />
+              </linearGradient>
+            </defs>
 
-          {flowData.edges.map(edge => {
-            const sourceNode = nodeMap.get(edge.source);
-            const targetNode = nodeMap.get(edge.target);
-            if (!sourceNode || !targetNode) return null;
+            {flow.edges.map(edge => {
+              const s = nodeMap.get(edge.source);
+              const t = nodeMap.get(edge.target);
+              if (!s || !t) return null;
+              const startX = s.x + NODE_WIDTH, startY = s.y + NODE_HEIGHT / 2;
+              const endX = t.x, endY = t.y + NODE_HEIGHT / 2;
+              const dx = Math.max(Math.abs(endX - startX) * 0.5, 40);
+              const d = `M ${startX} ${startY} C ${startX + dx} ${startY}, ${endX - dx} ${endY}, ${endX} ${endY}`;
+              const active = focusId === edge.source || focusId === edge.target;
+              return (
+                <g key={edge.id} className={`canvas-edge${active ? ' active' : ''}${focusId && !active ? ' dimmed' : ''}`}>
+                  <path d={d} className="edge-halo" />
+                  <path
+                    d={d}
+                    className={`edge-path${edge.animated ? ' animated' : ''}`}
+                    markerEnd={active ? 'url(#ic-arrowhead-selected)' : 'url(#ic-arrowhead)'}
+                  />
+                  {edge.label && (
+                    <g transform={`translate(${(startX + endX) / 2}, ${(startY + endY) / 2 - 8})`}>
+                      <rect x="-38" y="-10" width="76" height="18" rx="4" className="edge-label-bg" />
+                      <text x="0" y="3" textAnchor="middle" className="edge-label-text">{edge.label}</text>
+                    </g>
+                  )}
+                </g>
+              );
+            })}
+          </svg>
 
-            // Compute connection handle coordinates
-            const startX = sourceNode.x + NODE_WIDTH;
-            const startY = sourceNode.y + NODE_HEIGHT / 2;
-            const endX = targetNode.x;
-            const endY = targetNode.y + NODE_HEIGHT / 2;
-
-            // Bezier control points for smooth fluid curves
-            const dx = Math.abs(endX - startX) * 0.5;
-            const cp1x = startX + Math.max(dx, 40);
-            const cp1y = startY;
-            const cp2x = endX - Math.max(dx, 40);
-            const cp2y = endY;
-
-            const pathD = `M ${startX} ${startY} C ${cp1x} ${cp1y}, ${cp2x} ${cp2y}, ${endX} ${endY}`;
-            const isSelected = selectedNodeId === edge.source || selectedNodeId === edge.target;
-
+          {nodes.map(node => {
+            const isSelected = selectedId === node.id;
+            const dimmed = focusId !== null && focusId !== node.id && !linked(node.id, focusId);
             return (
-              <g key={edge.id} className="canvas-edge-group">
-                {/* Outer halo path */}
-                <path
-                  d={pathD}
-                  fill="none"
-                  stroke={isSelected ? 'rgba(200, 224, 74, 0.3)' : 'transparent'}
-                  strokeWidth={8}
-                />
-                {/* Main curve path */}
-                <path
-                  d={pathD}
-                  fill="none"
-                  stroke={isSelected ? 'url(#ic-edge-gradient)' : 'rgba(255, 255, 255, 0.25)'}
-                  strokeWidth={isSelected ? 2.5 : 1.8}
-                  strokeDasharray={edge.animated ? '6 4' : undefined}
-                  markerEnd={isSelected ? 'url(#ic-arrowhead-selected)' : 'url(#ic-arrowhead)'}
-                />
-                {/* Edge Label */}
-                {edge.label && (
-                  <g transform={`translate(${(startX + endX) / 2}, ${(startY + endY) / 2 - 8})`}>
-                    <rect
-                      x="-38"
-                      y="-10"
-                      width="76"
-                      height="18"
-                      rx="4"
-                      fill="rgba(18, 20, 26, 0.9)"
-                      stroke="rgba(255, 255, 255, 0.15)"
-                      strokeWidth="1"
-                    />
-                    <text
-                      x="0"
-                      y="2"
-                      textAnchor="middle"
-                      fill="rgba(255, 255, 255, 0.8)"
-                      fontSize="10"
-                      fontFamily="sans-serif"
-                    >
-                      {edge.label}
-                    </text>
-                  </g>
-                )}
-              </g>
+              <div
+                key={node.id}
+                data-node-id={node.id}
+                role="button"
+                tabIndex={0}
+                aria-pressed={isSelected}
+                aria-label={`${node.type} node ${node.label}${node.sublabel ? `: ${node.sublabel}` : ''}`}
+                title={node.path}
+                className={`canvas-node-card node-type-${node.type}${isSelected ? ' selected' : ''}${dimmed ? ' dimmed' : ''}`}
+                style={{ left: node.x, top: node.y, width: NODE_WIDTH, minHeight: NODE_HEIGHT }}
+                onPointerEnter={() => setHoverId(node.id)}
+                onPointerLeave={() => setHoverId(h => (h === node.id ? null : h))}
+                onFocus={() => setHoverId(node.id)}
+                onBlur={() => setHoverId(h => (h === node.id ? null : h))}
+              >
+                <div className="node-handle handle-left" />
+                <div className="node-handle handle-right" />
+                <div className="node-card-header">
+                  <div className="node-card-header-left">
+                    {typeIcon(node.type)}
+                    <span className="node-card-badge">{node.valueType && node.valueType !== 'node' ? node.valueType : node.type}</span>
+                  </div>
+                  {node.status && <div className={`node-status-dot ${node.status}`} title={`Status: ${node.status}`} />}
+                </div>
+                <div className="node-card-body">
+                  <div className="node-card-title">{node.label}</div>
+                  {node.sublabel && <div className="node-card-sublabel">{node.sublabel}</div>}
+                </div>
+              </div>
             );
           })}
-        </svg>
-
-        {/* ── Render Node Cards ──────────────────────────── */}
-        {flowData.nodes.map(node => {
-          const isSelected = selectedNodeId === node.id;
-
-          return (
-            <div
-              key={node.id}
-              className={`canvas-node-card node-type-${node.type || 'process'} ${isSelected ? 'selected' : ''}`}
-              style={{
-                position: 'absolute',
-                left: `${node.x}px`,
-                top: `${node.y}px`,
-                width: `${NODE_WIDTH}px`,
-                minHeight: `${NODE_HEIGHT}px`,
-                pointerEvents: 'auto',
-              }}
-              onMouseDown={e => handleNodeMouseDown(e, node.id, node.x, node.y)}
-            >
-              {/* Connection Handles */}
-              <div className="node-handle handle-left" />
-              <div className="node-handle handle-right" />
-
-              {/* Node Card Header */}
-              <div className="node-card-header">
-                <div className="node-card-header-left">
-                  {getTypeIcon(node.type)}
-                  <span className="node-card-badge">{node.type || 'node'}</span>
-                </div>
-                {node.status && (
-                  <div className={`node-status-dot ${node.status}`} title={`Status: ${node.status}`} />
-                )}
-              </div>
-
-              {/* Node Content */}
-              <div className="node-card-body">
-                <div className="node-card-title">{node.label}</div>
-                {node.sublabel && <div className="node-card-sublabel">{node.sublabel}</div>}
-              </div>
-            </div>
-          );
-        })}
-      </div>
-
-      {/* ── Required Floating Bottom Control Panel ───────── */}
-      <div className="floating-canvas-dock">
-        {/* Floating status hint text */}
-        <div className="dock-hint-text">
-          <Move size={12} style={{ opacity: 0.6 }} />
-          Drag to pan · Scroll to zoom · Double-click to reset
         </div>
+      )}
 
+      {flow.truncated && (
+        <div className="canvas-ui canvas-banner" role="status">
+          <AlertTriangle size={12} /> Large input — showing the first {nodes.length} nodes. Nodes marked with an orange dot have hidden children.
+        </div>
+      )}
+
+      {/* ── Selection details ───────────────────────────── */}
+      {selected && (
+        <aside className="canvas-ui canvas-details" aria-label="Node details">
+          <div className="canvas-details-head">
+            {typeIcon(selected.type)}
+            <strong className="canvas-details-title">{selected.label}</strong>
+            <button className="dock-icon-btn" onClick={() => setSelectedId(null)} aria-label="Close details" title="Close (Esc)">
+              <X size={14} />
+            </button>
+          </div>
+          <dl className="canvas-details-list">
+            {selected.path && (<><dt>Path</dt><dd><code>{selected.path}</code></dd></>)}
+            <dt>Type</dt><dd>{selected.valueType ?? selected.type}</dd>
+            {selected.preview !== undefined && (<><dt>Value</dt><dd><code className="canvas-details-value">{selected.preview}</code></dd></>)}
+            <dt>Children</dt><dd>{childCount(selected.id)}{selected.truncatedChildren ? ` (+${selected.truncatedChildren} hidden)` : ''}</dd>
+          </dl>
+          <div className="canvas-details-actions">
+            <button className="btn btn-ghost btn-sm" onClick={() => centerOn(selected)}><Focus size={12} /> Center</button>
+            {selected.path && (
+              <button className="btn btn-ghost btn-sm" onClick={() => copyPath(selected.path)}><Copy size={12} /> Copy path</button>
+            )}
+          </div>
+        </aside>
+      )}
+
+      {/* ── Floating control dock ───────────────────────── */}
+      <div className="canvas-ui floating-canvas-dock" role="toolbar" aria-label="Canvas controls">
+        <div className="dock-hint-text">
+          <Move size={12} aria-hidden />
+          <span>Drag to pan · Scroll to zoom · <kbd className="kbd">F</kbd> fit</span>
+        </div>
         <div className="dock-vr" />
-
-        {/* Zoom controls & percentage */}
         <div className="dock-controls">
+          <button className="dock-icon-btn" onClick={() => zoomBy(1 / 1.2)} title="Zoom out (−)" aria-label="Zoom out"><ZoomOut size={14} /></button>
+          <span className="dock-scale-text" aria-live="polite">{Math.round(view.scale * 100)}%</span>
+          <button className="dock-icon-btn" onClick={() => zoomBy(1.2)} title="Zoom in (+)" aria-label="Zoom in"><ZoomIn size={14} /></button>
+          <button className="dock-icon-btn" onClick={resetView} title="Reset to 100% (0)" aria-label="Reset zoom"><RotateCcw size={14} /></button>
+          <button className="dock-icon-btn" onClick={() => fit()} title="Fit to view (F)" aria-label="Fit to view"><Focus size={14} /></button>
           <button
-            className="dock-icon-btn"
-            onClick={() => setScale(s => Math.max(s * 0.85, 0.2))}
-            title="Zoom Out"
-          >
-            <ZoomOut size={14} />
-          </button>
-
-          <span className="dock-scale-text">
-            {Math.round(scale * 100)}%
-          </span>
-
-          <button
-            className="dock-icon-btn"
-            onClick={() => setScale(s => Math.min(s * 1.15, 5))}
-            title="Zoom In"
-          >
-            <ZoomIn size={14} />
-          </button>
-
-          <button
-            className="dock-icon-btn"
-            onClick={resetView}
-            title="Reset Pan & Zoom (100%)"
-          >
-            <RotateCcw size={14} />
-          </button>
-
-          <button
-            className="dock-icon-btn"
-            onClick={centerDiagram}
-            title="Fit / Center View"
-          >
-            <Focus size={14} />
-          </button>
-
-          <button
-            className={`dock-icon-btn ${isFullscreen ? 'active' : ''}`}
-            onClick={() => setIsFullscreen(!isFullscreen)}
-            title={isFullscreen ? 'Exit Fullscreen' : 'Fullscreen Canvas'}
+            className={`dock-icon-btn${isFullscreen ? ' active' : ''}`}
+            onClick={() => setIsFullscreen(f => !f)}
+            title={isFullscreen ? 'Exit fullscreen (Esc)' : 'Fullscreen'}
+            aria-label={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
+            aria-pressed={isFullscreen}
           >
             {isFullscreen ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
           </button>
