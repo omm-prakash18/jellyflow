@@ -1,115 +1,59 @@
-import React, { useEffect, useRef, useId } from 'react';
-import mermaid from 'mermaid';
-
-mermaid.initialize({
-  startOnLoad: false,
-  theme: 'base',
-  securityLevel: 'loose',
-  flowchart: {
-    useMaxWidth: false,
-    htmlLabels: true,
-    nodeSpacing: 50,
-    rankSpacing: 60,
-    curve: 'rounded',
-  },
-  themeVariables: {
-    // Dark dashboard monochrome + lime accent
-    primaryColor:        'rgba(200, 224, 74, 0.10)',
-    primaryTextColor:    '#f0f0f0',
-    primaryBorderColor:  'rgba(200, 224, 74, 0.50)',
-    secondaryColor:      'rgba(255, 255, 255, 0.05)',
-    secondaryTextColor:  '#f0f0f0',
-    secondaryBorderColor:'rgba(255, 255, 255, 0.15)',
-    tertiaryColor:       'rgba(255, 255, 255, 0.04)',
-    tertiaryTextColor:   '#f0f0f0',
-    tertiaryBorderColor: 'rgba(255, 255, 255, 0.10)',
-    lineColor:           'rgba(255, 255, 255, 0.20)',
-    textColor:           '#f0f0f0',
-    mainBkg:             'transparent',
-    nodeTextColor:       '#f0f0f0',
-    fontFamily:          '"Inter", "Segoe UI", sans-serif',
-    fontSize:            '13px',
-    edgeLabelBackground: 'rgba(26, 26, 26, 0.95)',
-  },
-  themeCSS: `
-    .node rect, .node ellipse, .node polygon, .node circle {
-      stroke-width: 1px;
-      filter: drop-shadow(0 2px 6px rgba(0,0,0,0.6));
-      rx: 6; ry: 6;
-    }
-    .node rect    { fill: rgba(200,224,74,0.08);  stroke: rgba(200,224,74,0.40); }
-    .node polygon { fill: rgba(255,255,255,0.05); stroke: rgba(255,255,255,0.18); }
-    .node circle  { fill: rgba(255,255,255,0.04); stroke: rgba(255,255,255,0.14); }
-    .node ellipse { fill: rgba(200,224,74,0.06);  stroke: rgba(200,224,74,0.30); }
-    .node text { fill: #f0f0f0 !important; font-weight: 500; font-size: 12px; }
-    .edgePath .path { stroke: rgba(255,255,255,0.18); stroke-width: 1.5px; }
-    .edgeLabel text { fill: #888 !important; font-size: 11px; }
-    .cluster rect { fill: rgba(255,255,255,0.02); stroke: rgba(255,255,255,0.08); stroke-width: 1px; rx: 8; ry: 8; }
-    .cluster text { fill: rgba(200,224,74,0.6) !important; font-weight: 600; font-size: 11px; }
-    .marker { fill: rgba(255,255,255,0.20); stroke: rgba(255,255,255,0.20); }
-  `,
-});
+import React, { useEffect, useRef, useState } from 'react';
+import { AlertTriangle } from 'lucide-react';
+import { renderMermaid, type Theme } from '../lib/mermaid';
 
 interface MermaidChartProps {
   chart: string;
+  theme?: Theme;
 }
 
-const MermaidChart: React.FC<MermaidChartProps> = ({ chart }) => {
+const MermaidChart: React.FC<MermaidChartProps> = ({ chart, theme = 'dark' }) => {
   const containerRef = useRef<HTMLDivElement>(null);
-  // Use a stable unique ID (React 18 useId)
-  const uid = useId().replace(/:/g, '');
-  const chartId = `mc_${uid}`;
+  const [error, setError] = useState<{ chart: string; message: string } | null>(null);
 
   useEffect(() => {
-    if (!containerRef.current || !chart) return;
-
+    if (!chart) return;
     let cancelled = false;
 
-    mermaid.render(chartId, chart)
-      .then(({ svg }) => {
+    renderMermaid(chart, theme)
+      .then(svg => {
         if (cancelled || !containerRef.current) return;
-        containerRef.current.innerHTML = svg;
+        containerRef.current.innerHTML = svg; // sanitised by mermaid (securityLevel: strict)
         const svgEl = containerRef.current.querySelector('svg');
         if (svgEl) {
-          svgEl.style.width = '100%';
-          svgEl.style.height = '100%';
+          svgEl.classList.add('mermaid-output');
+          svgEl.setAttribute('role', 'img');
+          svgEl.setAttribute('aria-label', 'Generated flowchart');
           svgEl.style.maxWidth = 'none';
-          svgEl.style.maxHeight = 'none';
-          svgEl.style.display = 'block';
-          svgEl.setAttribute('preserveAspectRatio', 'xMidYMid meet');
         }
+        setError(null);
       })
-      .catch((err) => {
-        if (cancelled || !containerRef.current) return;
-        console.error('Mermaid render error:', err);
-        containerRef.current.innerHTML = `
-          <div style="
-            display:flex; flex-direction:column; align-items:center; justify-content:center;
-            height:100%; padding:2rem; gap:16px; color:#7a9050;
-          ">
-            <div style="font-size:32px;">⚠</div>
-            <div style="font-size:14px; font-weight:600; color:#F5A623;">Failed to render diagram</div>
-            <div style="font-size:12px; color:#7a9050; text-align:center; max-width:360px; line-height:1.6;">
-              The generated Mermaid syntax could not be parsed. Try regenerating or switching to Code view to inspect the output.
-            </div>
-            <pre style="
-              font-family:'Fira Code',monospace; font-size:11px; color:#7a9050;
-              background:rgba(0,0,0,0.35); padding:12px 16px; border-radius:8px;
-              max-height:180px; overflow:auto; max-width:90%; text-align:left;
-              border:1px solid rgba(140,198,63,0.10); line-height:1.5;
-            ">${chart.slice(0, 600)}${chart.length > 600 ? '\n…' : ''}</pre>
-          </div>
-        `;
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        if (containerRef.current) containerRef.current.innerHTML = '';
+        setError({ chart, message: err instanceof Error ? err.message : String(err) });
       });
 
     return () => { cancelled = true; };
-  }, [chart, chartId]);
+  }, [chart, theme]);
+
+  const showError = error && error.chart === chart;
 
   return (
-    <div
-      ref={containerRef}
-      style={{ width: '100%', height: '100%', overflow: 'hidden' }}
-    />
+    <>
+      <div ref={containerRef} className="mermaid-host" style={{ display: showError ? 'none' : undefined }} />
+      {showError && (
+        <div className="empty-state" role="alert">
+          <div className="empty-state-box state-error"><AlertTriangle size={24} /></div>
+          <div className="empty-state-title">Failed to render diagram</div>
+          <div className="empty-state-hint wide">
+            The generated Mermaid syntax could not be parsed. Switch to the <strong>Code</strong> view to inspect it,
+            or regenerate.
+          </div>
+          <pre className="error-snippet">{error.message.slice(0, 400)}</pre>
+        </div>
+      )}
+    </>
   );
 };
 

@@ -1,212 +1,282 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import axios from 'axios';
 import {
-  GitBranch, Upload, Play, Download, Copy, Check,
-  Code2, BarChart2, LayoutGrid, Settings, RefreshCw,
-  AlertCircle, Layers, ChevronRight, Sun, Moon,
-  ZoomIn, ZoomOut, Maximize2, Minimize2, RotateCcw, Move, Focus,
+  GitBranch, Upload, Play, Download, Copy, Check, Code2, BarChart2, RefreshCw,
+  AlertCircle, ChevronRight, Sun, Moon, ZoomIn, ZoomOut, Maximize2, Minimize2,
+  RotateCcw, Move, Focus, Keyboard, Wand2, Trash2, FileJson, X, Image as ImageIcon,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
-import Editor from '@monaco-editor/react';
+import Editor, { type OnMount } from '@monaco-editor/react';
 import { TransformWrapper, TransformComponent } from 'react-zoom-pan-pinch';
 import MermaidChart from './components/MermaidChart';
 import MermaidCodeView from './components/MermaidCodeView';
 import LoadingAnimation from './components/LoadingAnimation';
 import InfiniteCanvasFlow from './components/InfiniteCanvasFlow';
+import { validateJson, formatJson, describeApiError, MAX_INPUT_BYTES, byteLength } from './lib/json';
+import { SAMPLES, DEFAULT_SAMPLE } from './lib/samples';
+import { renderMermaid, downloadPng, downloadSvg, type Theme } from './lib/mermaid';
 
-const API_BASE_URL = 'http://localhost:8002';
+const API_BASE_URL = (import.meta.env.VITE_API_URL as string | undefined)?.replace(/\/+$/, '') || 'http://localhost:8002';
+const POLL_INTERVAL_MS = 600;
+const JOB_TIMEOUT_MS = 25000;
+
+type Status = 'idle' | 'pending' | 'processing' | 'complete' | 'failed';
+type ViewMode = 'interactive' | 'diagram' | 'code';
+type ApiState = 'checking' | 'online' | 'offline';
 
 /* ── Toast helper ──────────────────────────────────────── */
 function showToast(msg: string, type: 'success' | 'error' = 'success') {
   document.querySelector('.toast')?.remove();
   const el = document.createElement('div');
-  el.className = 'toast';
+  el.className = `toast${type === 'error' ? ' toast-error' : ''}`;
+  el.setAttribute('role', type === 'error' ? 'alert' : 'status');
   el.textContent = msg;
-  if (type === 'error') {
-    el.style.cssText = 'border-color:rgba(224,82,82,0.3);color:#e05252;';
-  }
   document.body.appendChild(el);
   setTimeout(() => {
-    el.style.opacity = '0';
-    el.style.transition = 'opacity 0.25s ease';
+    el.classList.add('toast-out');
     setTimeout(() => el.remove(), 250);
   }, 2600);
 }
 
-const DEFAULT_JSON = JSON.stringify({
-  system: "E-Commerce Payment Gateway Engine",
-  version: "v2.4.0",
-  environment: "production",
-  workflow: {
-    auth_service: {
-      provider: "OAuth2 / JWT",
-      token_validation: true,
-      rate_limit_per_min: 5000
-    },
-    order_service: {
-      endpoint: "POST /api/v2/checkout",
-      validate_cart: true,
-      inventory_check: {
-        warehouse_api: "https://inventory.internal/stock",
-        reserve_hold_time_sec: 900
-      }
-    },
-    payment_processor: {
-      primary_gateway: "Stripe API",
-      fallback_gateway: "PayPal Commerce",
-      retry_policy: {
-        max_attempts: 3,
-        backoff_ms: 1000
-      },
-      supported_methods: [
-        "credit_card",
-        "apple_pay",
-        "google_pay"
-      ]
-    },
-    notification_service: {
-      email_provider: "SendGrid",
-      sms_provider: "Twilio",
-      webhooks: [
-        "https://analytics.internal/events",
-        "https://crm.internal/orders"
-      ]
-    }
-  }
-}, null, 2);
+function readStoredTheme(): Theme {
+  try {
+    const t = localStorage.getItem('jellyflow_theme');
+    if (t === 'dark' || t === 'light') return t;
+  } catch { /* storage blocked */ }
+  return window.matchMedia?.('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+}
+
+const isTypingTarget = (t: EventTarget | null) =>
+  t instanceof HTMLElement && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName) || !!t.closest('.monaco-editor'));
+
+const SHORTCUTS: [string, string][] = [
+  ['Ctrl / ⌘ + Enter', 'Generate flowchart'],
+  ['Alt + 1 / 2 / 3', 'Canvas / Mermaid / Code view'],
+  ['Alt + Shift + F', 'Format JSON'],
+  ['+  /  −', 'Zoom canvas in / out'],
+  ['0', 'Reset zoom to 100%'],
+  ['F', 'Fit graph to view'],
+  ['Arrow keys', 'Pan canvas (Shift = faster)'],
+  ['Tab  /  Enter', 'Move between nodes / select'],
+  ['Esc', 'Deselect · exit fullscreen · close dialogs'],
+  ['?', 'Show this help'],
+];
 
 /* ── App ───────────────────────────────────────────────── */
 export default function App() {
-  const [jsonInput, setJsonInput] = useState(DEFAULT_JSON);
-  const [jobId, setJobId]   = useState<string | null>(null);
-  const [status, setStatus] = useState<'idle' | 'pending' | 'processing' | 'complete' | 'failed'>('idle');
+  const [jsonInput, setJsonInput] = useState(DEFAULT_SAMPLE.json);
+  const [generated, setGenerated] = useState<{ json: string; run: number } | null>(null);
+  const [jobId, setJobId] = useState<string | null>(null);
+  const [status, setStatus] = useState<Status>('idle');
   const [mermaidCode, setMermaidCode] = useState<string | null>(null);
-  const [serverError,  setServerError]  = useState<string | null>(null);
-  const [isDragging,   setIsDragging]   = useState(false);
-  const [viewMode,     setViewMode]     = useState<'interactive' | 'diagram' | 'code'>('interactive');
-  const [dividerPos,   setDividerPos]   = useState(42);
-  const [isResizing,   setIsResizing]   = useState(false);
-  const [copied,       setCopied]       = useState(false);
-  const [activeTab,    setActiveTab]    = useState<'editor' | 'output'>('editor');
+  const [serverError, setServerError] = useState<string | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
+  const [viewMode, setViewMode] = useState<ViewMode>('interactive');
+  const [dividerPos, setDividerPos] = useState(42);
+  const [isResizing, setIsResizing] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [activeTab, setActiveTab] = useState<'editor' | 'output'>('editor');
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [theme, setTheme] = useState<'dark' | 'light'>(() => {
-    return (localStorage.getItem('jellyflow_theme') as 'dark' | 'light') || 'dark';
-  });
+  const [showHelp, setShowHelp] = useState(false);
+  const [apiState, setApiState] = useState<ApiState>('checking');
+  const [theme, setTheme] = useState<Theme>(readStoredTheme);
+
+  const containerRef = useRef<HTMLDivElement>(null);
+  const editorRef = useRef<Parameters<OnMount>[0] | null>(null);
+  const dragDepth = useRef(0);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
-    localStorage.setItem('jellyflow_theme', theme);
+    try { localStorage.setItem('jellyflow_theme', theme); } catch { /* storage blocked */ }
   }, [theme]);
 
-  const containerRef = useRef<HTMLDivElement>(null);
+  /* ── Validation ─────────────────────────────────────── */
+  const validation = useMemo(() => validateJson(jsonInput), [jsonInput]);
+  const isInputValid = validation.ok;
+  const isLoading = status === 'pending' || status === 'processing';
+  const lineCount = useMemo(() => jsonInput.split('\n').length, [jsonInput]);
+  const sizeKb = useMemo(() => byteLength(jsonInput) / 1024, [jsonInput]);
 
-  /* ── Escape key listener for Fullscreen mode ──────────── */
+  /* ── API health check ───────────────────────────────── */
   useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && isFullscreen) {
-        setIsFullscreen(false);
-      }
+    let alive = true;
+    const check = () =>
+      axios.get(`${API_BASE_URL}/health`, { timeout: 4000 })
+        .then(() => alive && setApiState('online'))
+        .catch(() => alive && setApiState('offline'));
+    check();
+    const id = window.setInterval(check, 15000);
+    return () => { alive = false; clearInterval(id); };
+  }, []);
+
+  /* ── Job polling ────────────────────────────────────── */
+  useEffect(() => {
+    if (!jobId) return;
+    const controller = new AbortController();
+    const started = Date.now();
+    let timer = 0;
+
+    const fail = (msg: string, toast: string) => {
+      setStatus('failed');
+      setServerError(msg);
+      showToast(toast, 'error');
     };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isFullscreen]);
 
-  /* JSON validation */
-  let isInputValid = true;
-  let jsonError: string | null = null;
-  try { if (jsonInput.trim()) JSON.parse(jsonInput); }
-  catch { isInputValid = false; jsonError = 'Invalid JSON'; }
-  const errorMsg   = jsonError || serverError;
-  const isLoading  = status === 'pending' || status === 'processing';
-
-  /* ── Polling ─────────────────────────────────────────── */
-  useEffect(() => {
-    if (!jobId || !isLoading) return;
-    const startTime = Date.now();
-    const TIMEOUT_MS = 20000;
-
-    const id = window.setInterval(async () => {
-      if (Date.now() - startTime > TIMEOUT_MS) {
-        clearInterval(id);
-        setStatus('failed');
-        setServerError('Request timed out. The server took too long to complete flowchart generation.');
-        showToast('Processing timed out', 'error');
+    const poll = async () => {
+      if (Date.now() - started > JOB_TIMEOUT_MS) {
+        fail('Request timed out — the server took too long to generate the flowchart.', 'Processing timed out');
         return;
       }
-
       try {
-        const res = await axios.get(`${API_BASE_URL}/job/${jobId}`, { timeout: 5000 });
-        const currentStatus = res.data.status;
-
-        if (currentStatus === 'complete') {
-          clearInterval(id);
-          setStatus('complete');
+        const res = await axios.get(`${API_BASE_URL}/job/${encodeURIComponent(jobId)}`, { timeout: 5000, signal: controller.signal });
+        const s = res.data?.status;
+        if (s === 'complete') {
           if (res.data.mermaid_output) {
             setMermaidCode(res.data.mermaid_output);
+            setStatus('complete');
             setActiveTab('output');
+            showToast('✓ Flowchart ready');
           } else {
-            setStatus('failed');
-            setServerError('Server finished processing but returned an empty diagram.');
-            showToast('Empty diagram returned', 'error');
+            fail('The server finished but returned an empty diagram.', 'Empty diagram returned');
           }
-        } else if (currentStatus === 'failed') {
-          clearInterval(id);
-          setStatus('failed');
-          setServerError(res.data.error || 'AI processing failed. Please try again.');
-          showToast('Flow generation failed', 'error');
-        } else if (currentStatus === 'pending' || currentStatus === 'processing') {
-          setStatus(currentStatus);
-        } else {
-          clearInterval(id);
-          setStatus('failed');
-          setServerError(`Unknown status returned by server: ${currentStatus}`);
+          return;
         }
+        if (s === 'failed') {
+          fail(res.data.error || 'Processing failed. Please try again.', 'Flow generation failed');
+          return;
+        }
+        if (s === 'pending' || s === 'processing') {
+          setStatus(s);
+          timer = window.setTimeout(poll, POLL_INTERVAL_MS);
+          return;
+        }
+        fail(`Unknown status returned by server: ${String(s)}`, 'Unexpected server response');
       } catch (e) {
-        clearInterval(id);
-        setStatus('failed');
-        const errMsg = axios.isAxiosError(e)
-          ? (typeof e.response?.data?.detail === 'string' ? e.response.data.detail : 'Backend connection error')
-          : 'Failed to connect to backend server';
-        setServerError(errMsg);
-        showToast('Backend connection error', 'error');
+        if (axios.isCancel(e)) return;
+        fail(describeApiError(e, 'Lost connection to the backend'), 'Backend connection error');
       }
-    }, 500);
+    };
 
-    return () => clearInterval(id);
-  }, [jobId, isLoading]);
+    timer = window.setTimeout(poll, POLL_INTERVAL_MS);
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [jobId]);
 
-  /* ── Ctrl+Enter ──────────────────────────────────────── */
+  /* ── Generate ────────────────────────────────────────── */
+  const handleGenerate = useCallback(async () => {
+    if (!isInputValid || isLoading) return;
+    const snapshot = jsonInput;
+    setStatus('pending');
+    setJobId(null);
+    setMermaidCode(null);
+    setServerError(null);
+    setGenerated(g => ({ json: snapshot, run: (g?.run ?? 0) + 1 }));
+    try {
+      const res = await axios.post(
+        `${API_BASE_URL}/generate-flow`,
+        { json_input: snapshot, options: { direction: 'TD' } },
+        { timeout: 10000 },
+      );
+      if (res.data?.job_id) setJobId(res.data.job_id);
+      else throw new Error('Invalid response from server: missing job_id');
+    } catch (e) {
+      const msg = describeApiError(e, 'Failed to submit job');
+      setStatus('failed');
+      setServerError(msg);
+      showToast(`Submission failed: ${msg}`, 'error');
+    }
+  }, [isInputValid, isLoading, jsonInput]);
+
+  const handleFormat = useCallback(() => {
+    const out = formatJson(jsonInput);
+    if (out === null) { showToast('Fix the JSON errors before formatting', 'error'); return; }
+    setJsonInput(out);
+    showToast('✓ Formatted');
+  }, [jsonInput]);
+
+  const handleReset = () => {
+    setMermaidCode(null);
+    setStatus('idle');
+    setJobId(null);
+    setServerError(null);
+    setGenerated(null);
+  };
+
+  const loadText = (text: string, label: string) => {
+    setJsonInput(text);
+    setServerError(null);
+    setActiveTab('editor');
+    showToast(`✓ ${label} loaded`);
+  };
+
+  /* ── Global keyboard shortcuts ───────────────────────── */
+  const latest = useRef({ handleGenerate, handleFormat, isInputValid, isLoading });
+  useEffect(() => { latest.current = { handleGenerate, handleFormat, isInputValid, isLoading }; });
+
   useEffect(() => {
-    const h = (e: KeyboardEvent) => {
+    const onKey = (e: KeyboardEvent) => {
+      const l = latest.current;
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault();
-        if (isInputValid && !isLoading) handleGenerate();
+        if (l.isInputValid && !l.isLoading) l.handleGenerate();
+        return;
+      }
+      if (e.altKey && e.shiftKey && (e.key === 'F' || e.key === 'f')) {
+        e.preventDefault();
+        l.handleFormat();
+        return;
+      }
+      if (e.altKey && !e.ctrlKey && ['1', '2', '3'].includes(e.key)) {
+        e.preventDefault();
+        setViewMode((['interactive', 'diagram', 'code'] as const)[Number(e.key) - 1]);
+        setActiveTab('output');
+        return;
+      }
+      if (e.key === 'Escape') {
+        setShowHelp(false);
+        setIsFullscreen(false);
+        return;
+      }
+      if (e.key === '?' && !isTypingTarget(e.target)) {
+        e.preventDefault();
+        setShowHelp(h => !h);
       }
     };
-    window.addEventListener('keydown', h);
-    return () => window.removeEventListener('keydown', h);
-  }, [isInputValid, isLoading]);
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
 
   /* ── File handling ───────────────────────────────────── */
-  const handleDragOver  = (e: React.DragEvent) => { e.preventDefault(); e.stopPropagation(); setIsDragging(true); };
-  const handleDragLeave = (e: React.DragEvent) => { e.preventDefault(); e.stopPropagation(); setIsDragging(false); };
+  const hasFiles = (e: React.DragEvent) => Array.from(e.dataTransfer?.types ?? []).includes('Files');
+  const handleDragEnter = (e: React.DragEvent) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    dragDepth.current++;
+    setIsDragging(true);
+  };
+  const handleDragOver = (e: React.DragEvent) => { if (hasFiles(e)) e.preventDefault(); };
+  const handleDragLeave = (e: React.DragEvent) => {
+    if (!hasFiles(e)) return;
+    dragDepth.current = Math.max(0, dragDepth.current - 1);
+    if (dragDepth.current === 0) setIsDragging(false);
+  };
 
   const readFile = (file: File) => {
-    if (!file.name.endsWith('.json')) { showToast('Please drop a .json file', 'error'); return; }
-    if (file.size > 500 * 1024)      { showToast('File too large (max 500 KB)', 'error'); return; }
+    const looksJson = /\.json$/i.test(file.name) || file.type === 'application/json';
+    if (!looksJson) { showToast('Please choose a .json file', 'error'); return; }
+    if (file.size > MAX_INPUT_BYTES) { showToast('File too large (max 500 KB)', 'error'); return; }
     const reader = new FileReader();
     reader.onload = ev => {
-      if (ev.target?.result) {
-        setJsonInput(ev.target.result as string);
-        setServerError(null);
-        showToast('✓ File loaded');
-      }
+      const text = typeof ev.target?.result === 'string' ? ev.target.result : '';
+      if (!text.trim()) { showToast('That file is empty', 'error'); return; }
+      loadText(text, file.name);
     };
+    reader.onerror = () => showToast('Could not read that file', 'error');
     reader.readAsText(file);
   };
 
   const handleDrop = (e: React.DragEvent) => {
-    e.preventDefault(); e.stopPropagation();
+    e.preventDefault();
+    dragDepth.current = 0;
     setIsDragging(false);
     const file = e.dataTransfer.files?.[0];
     if (file) readFile(file);
@@ -218,157 +288,124 @@ export default function App() {
     e.target.value = '';
   };
 
-  /* ── Generate ────────────────────────────────────────── */
-  const handleGenerate = async () => {
-    if (!isInputValid || isLoading) return;
-    setStatus('pending');
-    setJobId(null);
-    setMermaidCode(null);
-    setServerError(null);
-    try {
-      const res = await axios.post(
-        `${API_BASE_URL}/generate-flow`,
-        {
-          json_input: jsonInput,
-          options: { direction: 'TD' },
-        },
-        { timeout: 10000 }
-      );
-      if (res.data && res.data.job_id) {
-        setJobId(res.data.job_id);
-      } else {
-        throw new Error('Invalid response from server: missing job_id');
-      }
-    } catch (e) {
-      setStatus('failed');
-      const errMsg = axios.isAxiosError(e)
-        ? (typeof e.response?.data?.detail === 'string' ? e.response.data.detail : e.message || 'Failed to submit job')
-        : (e instanceof Error ? e.message : 'Failed to submit job');
-      setServerError(errMsg);
-      showToast(`Submission failed: ${errMsg}`, 'error');
-    }
-  };
-
-  /* ── Copy ────────────────────────────────────────────── */
+  /* ── Copy / export ───────────────────────────────────── */
   const handleCopy = useCallback(() => {
     if (!mermaidCode) return;
-    navigator.clipboard.writeText(mermaidCode).then(() => {
-      setCopied(true);
-      showToast('✓ Copied to clipboard');
-      setTimeout(() => setCopied(false), 2000);
-    });
+    if (!navigator.clipboard) { showToast('Clipboard unavailable in this browser', 'error'); return; }
+    navigator.clipboard.writeText(mermaidCode).then(
+      () => {
+        setCopied(true);
+        showToast('✓ Mermaid code copied');
+        setTimeout(() => setCopied(false), 2000);
+      },
+      () => showToast('Could not copy to clipboard', 'error'),
+    );
   }, [mermaidCode]);
 
-  /* ── Export PNG ──────────────────────────────────────── */
-  const handleExport = useCallback(() => {
-    const svg = document.querySelector('.mermaid-canvas-wrapper svg') as SVGSVGElement | null;
-    if (!svg) { showToast('No diagram to export', 'error'); return; }
-    const s = new XMLSerializer().serializeToString(svg);
-    const canvas = document.createElement('canvas');
-    const box = svg.getBoundingClientRect();
-    const sc = 2;
-    canvas.width  = box.width * sc;
-    canvas.height = box.height * sc;
-    const ctx = canvas.getContext('2d')!;
-    ctx.scale(sc, sc);
-    ctx.fillStyle = '#1a1a1a';
-    ctx.fillRect(0, 0, box.width, box.height);
-    const img = new Image();
-    const blob = new Blob([s], { type: 'image/svg+xml' });
-    const url  = URL.createObjectURL(blob);
-    img.onload = () => {
-      ctx.drawImage(img, 0, 0);
-      URL.revokeObjectURL(url);
-      const a = document.createElement('a');
-      a.href = canvas.toDataURL('image/png');
-      a.download = 'jellyflow.png';
-      a.click();
-      showToast('✓ Exported as PNG');
-    };
-    img.src = url;
-  }, []);
-
-  /* ── Resizer ─────────────────────────────────────────── */
-  useEffect(() => {
-    const onUp   = () => setIsResizing(false);
-    const onMove = (e: MouseEvent) => {
-      if (!isResizing || !containerRef.current) return;
-      const rect = containerRef.current.getBoundingClientRect();
-      const p = ((e.clientX - rect.left) / rect.width) * 100;
-      if (p > 20 && p < 80) setDividerPos(p);
-    };
-    if (isResizing) {
-      document.addEventListener('mousemove', onMove);
-      document.addEventListener('mouseup',  onUp);
+  const handleExport = useCallback(async (format: 'png' | 'svg') => {
+    if (!mermaidCode) return;
+    try {
+      const svg = await renderMermaid(mermaidCode, theme);
+      if (format === 'svg') downloadSvg(svg);
+      else await downloadPng(svg, theme);
+      showToast(`✓ Exported ${format.toUpperCase()}`);
+    } catch (e) {
+      showToast(`Export failed: ${e instanceof Error ? e.message : 'unknown error'}`, 'error');
     }
-    return () => {
-      document.removeEventListener('mousemove', onMove);
-      document.removeEventListener('mouseup',  onUp);
-    };
-  }, [isResizing]);
+  }, [mermaidCode, theme]);
+
+  /* ── Resizer (pointer + keyboard) ────────────────────── */
+  const onDividerPointerDown = (e: React.PointerEvent) => {
+    (e.target as HTMLElement).setPointerCapture(e.pointerId);
+    setIsResizing(true);
+  };
+  const onDividerPointerMove = (e: React.PointerEvent) => {
+    if (!isResizing || !containerRef.current) return;
+    const rect = containerRef.current.getBoundingClientRect();
+    const p = ((e.clientX - rect.left) / rect.width) * 100;
+    setDividerPos(Math.min(75, Math.max(25, p)));
+  };
+  const onDividerKey = (e: React.KeyboardEvent) => {
+    if (e.key === 'ArrowLeft') setDividerPos(p => Math.max(25, p - 3));
+    else if (e.key === 'ArrowRight') setDividerPos(p => Math.min(75, p + 3));
+    else return;
+    e.preventDefault();
+  };
+
+  const goToError = () => {
+    const ed = editorRef.current;
+    if (!ed || !validation.line) return;
+    setActiveTab('editor');
+    ed.revealLineInCenter(validation.line);
+    ed.setPosition({ lineNumber: validation.line, column: validation.column ?? 1 });
+    ed.focus();
+  };
 
   /* ── Status helpers ──────────────────────────────────── */
   const statusClass = isLoading ? 'running' : status === 'complete' ? 'complete' : status === 'failed' ? 'failed' : 'idle';
   const statusLabel = isLoading ? 'Processing' : status === 'complete' ? 'Complete' : status === 'failed' ? 'Failed' : 'Idle';
+  const viewTitle = viewMode === 'interactive' ? 'Infinite Canvas' : viewMode === 'diagram' ? 'Flowchart' : 'Mermaid Code';
+  const generateHint = validation.empty
+    ? 'Add some JSON first'
+    : !isInputValid ? 'Fix the JSON errors first' : 'Generate flowchart (Ctrl+Enter)';
 
   /* ── Render ──────────────────────────────────────────── */
   return (
     <div
       className="app-container"
+      onDragEnter={handleDragEnter}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
     >
       {/* ── Sidebar ─────────────────────────────────────── */}
-      <aside className="sidebar">
-        <div className="sidebar-logo">✦</div>
-
+      <aside className="sidebar" aria-label="Primary">
+        <div className="sidebar-logo" aria-hidden>✦</div>
         <nav className="sidebar-nav">
-          <button className="sidebar-icon active" title="Flow Generator">
+          <button className="sidebar-icon active" title="Flow Generator" aria-label="Flow Generator" aria-current="page">
             <GitBranch size={16} />
           </button>
-          <button className="sidebar-icon" title="Layouts">
-            <LayoutGrid size={16} />
-          </button>
-          <button className="sidebar-icon" title="Layers">
-            <Layers size={16} />
-          </button>
-          <button className="sidebar-icon" title="Alerts">
-            <AlertCircle size={16} />
+          <button className="sidebar-icon" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts" onClick={() => setShowHelp(true)}>
+            <Keyboard size={16} />
           </button>
         </nav>
-
         <div className="sidebar-bottom">
-          <button className="sidebar-icon" title="Settings">
-            <Settings size={16} />
+          <button
+            className="sidebar-icon"
+            onClick={() => setTheme(t => (t === 'dark' ? 'light' : 'dark'))}
+            title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+            aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+          >
+            {theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}
           </button>
         </div>
       </aside>
 
       {/* ── Main ────────────────────────────────────────── */}
       <div className="main">
-
-        {/* ── Top Bar ───────────────────────────────────── */}
         <header className="topbar">
           <div className="breadcrumb">
-            <span className="breadcrumb-item">Dashboard</span>
-            <ChevronRight size={12} className="breadcrumb-sep" />
-            <span className="breadcrumb-item">Tools</span>
-            <ChevronRight size={12} className="breadcrumb-sep" />
+            <span className="breadcrumb-item">JellyFlow</span>
+            <ChevronRight size={12} className="breadcrumb-sep" aria-hidden />
             <span className="breadcrumb-item current">Flow Generator</span>
           </div>
 
-          <div className="topbar-right topbar-stats" style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-            <div className="stat-pill">
-              <div className="stat-pill-dot" />
-              API Ready
+          <div className="topbar-right">
+            <div className="stat-pill" title={`API: ${API_BASE_URL}`}>
+              <div className={`stat-pill-dot ${apiState === 'online' ? '' : apiState === 'offline' ? 'err' : 'run'}`} />
+              {apiState === 'online' ? 'API online' : apiState === 'offline' ? 'API offline' : 'Checking API…'}
             </div>
-            <div className="stat-pill">
-              <div className="stat-pill-dot warn" />
+            <div className="stat-pill topbar-stats">
+              <div className={`stat-pill-dot ${isLoading ? 'run' : status === 'complete' ? '' : 'warn'}`} />
               {isLoading ? 'Generating…' : status === 'complete' ? 'Output ready' : 'Awaiting input'}
             </div>
-            <div className="vr" />
-            <div className="user-avatar" title="JellyFlow">JF</div>
+            <button
+              className="btn btn-ghost btn-icon-only theme-toggle-mobile"
+              onClick={() => setTheme(t => (t === 'dark' ? 'light' : 'dark'))}
+              aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+            >
+              {theme === 'dark' ? <Sun size={14} /> : <Moon size={14} />}
+            </button>
           </div>
         </header>
 
@@ -377,88 +414,57 @@ export default function App() {
           <div className="page-header-row">
             <div className="page-title-group">
               <h1 className="page-title">Flow Generator</h1>
-              <div className={`badge ${statusClass}`}>
+              <div className={`badge ${statusClass}`} role="status" aria-live="polite">
                 <div className="badge-dot" />
                 {statusLabel}
               </div>
             </div>
 
-            {/* Action buttons — Haulix style */}
-            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-              {/* Theme Toggle */}
-              <button
-                className="btn btn-ghost"
-                style={{ padding: '0 10px' }}
-                onClick={() => setTheme(t => (t === 'dark' ? 'light' : 'dark'))}
-                title={theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
-              >
-                {theme === 'dark' ? <Sun size={14} /> : <Moon size={14} />}
-                {theme === 'dark' ? 'Light' : 'Dark'}
-              </button>
+            <div className="header-actions">
+              <label className="btn btn-ghost file-input-wrapper" title="Upload a .json file (or drag & drop anywhere)">
+                <Upload size={14} />
+                <span className="btn-label">Upload</span>
+                <input type="file" accept=".json,application/json" onChange={handleFileUpload} aria-label="Upload JSON file" />
+              </label>
 
-              {/* Upload */}
-              <div className="file-input-wrapper">
-                <button className="btn btn-ghost" title="Upload .json file">
-                  <Upload size={14} />
-                  Upload JSON
-                </button>
-                <input type="file" accept=".json" onChange={handleFileUpload} />
-              </div>
-
-              {/* Copy code */}
-              <button
-                className="btn btn-ghost"
-                onClick={handleCopy}
-                disabled={!mermaidCode}
-                title="Copy Mermaid code"
-              >
+              <button className="btn btn-ghost" onClick={handleCopy} disabled={!mermaidCode} title="Copy Mermaid code">
                 {copied ? <Check size={14} strokeWidth={2.5} /> : <Copy size={14} />}
-                {copied ? 'Copied!' : 'Copy Code'}
+                <span className="btn-label">{copied ? 'Copied!' : 'Copy'}</span>
               </button>
 
-              {/* Export PNG */}
-              <button
-                className="btn btn-ghost"
-                onClick={handleExport}
-                disabled={!mermaidCode}
-                title="Export as PNG"
-              >
+              <button className="btn btn-ghost" onClick={() => handleExport('png')} disabled={!mermaidCode} title="Export flowchart as PNG">
+                <ImageIcon size={14} />
+                <span className="btn-label">PNG</span>
+              </button>
+              <button className="btn btn-ghost" onClick={() => handleExport('svg')} disabled={!mermaidCode} title="Export flowchart as SVG">
                 <Download size={14} />
-                Export
+                <span className="btn-label">SVG</span>
               </button>
 
-              {/* Generate — primary gold CTA */}
               <button
                 id="generate-btn"
                 className={`btn btn-primary${isLoading ? ' loading' : ''}`}
                 onClick={handleGenerate}
                 disabled={!isInputValid || isLoading}
-                title="Generate flowchart (Ctrl+Enter)"
+                title={generateHint}
               >
                 {isLoading
                   ? <><div className="spinner" />Generating…</>
-                  : <><Play size={14} fill="currentColor" />Activate Flow</>
-                }
+                  : <><Play size={14} fill="currentColor" />Generate</>}
               </button>
             </div>
           </div>
 
-          <div style={{ color: 'var(--text-muted)', fontSize: 12, marginBottom: 12 }}>
-            Kenworth AI · JSON-to-Flowchart · v2
+          <div className="page-subtitle">
+            Paste or drop JSON, then explore it as an interactive canvas or a Mermaid flowchart.
           </div>
 
-          {/* ── Tab Bar ─────────────────────────────────── */}
-          <div className="tabbar">
-            <button
-              className={`tab${activeTab === 'editor' ? ' active' : ''}`}
-              onClick={() => setActiveTab('editor')}
-            >
+          <div className="tabbar" role="tablist" aria-label="Workspace panels">
+            <button role="tab" aria-selected={activeTab === 'editor'} className={`tab${activeTab === 'editor' ? ' active' : ''}`} onClick={() => setActiveTab('editor')}>
               JSON Input
+              {!isInputValid && !validation.empty && <span className="tab-count tab-count-error">!</span>}
             </button>
-            <button
-              className={`tab${activeTab === 'output' ? ' active' : ''}`}
-              onClick={() => setActiveTab('output')}
-            >
+            <button role="tab" aria-selected={activeTab === 'output'} className={`tab${activeTab === 'output' ? ' active' : ''}`} onClick={() => setActiveTab('output')}>
               Output
               {mermaidCode && <span className="tab-count">1</span>}
             </button>
@@ -466,48 +472,77 @@ export default function App() {
         </div>
 
         {/* ── Workspace ─────────────────────────────────── */}
-        <div
-          className="workspace"
-          ref={containerRef}
-          onDragOver={handleDragOver}
-          onDragLeave={handleDragLeave}
-          onDrop={handleDrop}
-        >
+        <div className={`workspace show-${activeTab}`} ref={containerRef}>
           {/* ── Left Panel: Editor ───────────────────────── */}
-          <div
-            className="panel"
-            style={{ flex: `0 0 calc(${dividerPos}% - 6px)` }}
-          >
+          <section className="panel panel-editor" style={{ flexBasis: `calc(${dividerPos}% - 7px)` }} aria-label="JSON input">
             <div className="panel-header">
               <div className="panel-header-left">
-                <Code2 size={14} style={{ opacity: 0.4 }} />
+                <Code2 size={14} className="panel-icon" aria-hidden />
                 <span className="panel-title">JSON Input</span>
-                {errorMsg && (
-                  <div style={{
-                    display: 'flex', alignItems: 'center', gap: 4,
-                    fontSize: 11, color: 'var(--status-error)',
-                    background: 'var(--status-error-bg)',
-                    border: '1px solid rgba(224,82,82,0.2)',
-                    padding: '2px 8px', borderRadius: 20,
-                  }}>
-                    <AlertCircle size={10} />
-                    {errorMsg}
-                  </div>
-                )}
+                <select
+                  className="sample-select"
+                  value=""
+                  onChange={e => {
+                    const s = SAMPLES.find(x => x.id === e.target.value);
+                    if (s) loadText(s.json, `Sample “${s.name}”`);
+                  }}
+                  aria-label="Load a sample"
+                >
+                  <option value="" disabled>Samples…</option>
+                  {SAMPLES.map(s => <option key={s.id} value={s.id}>{s.name} — {s.description}</option>)}
+                </select>
               </div>
               <div className="panel-header-right">
-                <span className="panel-meta">
-                  {jsonInput.split('\n').length} lines
-                </span>
+                <span className="panel-meta">{lineCount} lines · {sizeKb < 1 ? '<1' : sizeKb.toFixed(1)} KB</span>
+                <button className="btn btn-ghost btn-icon-only" onClick={handleFormat} disabled={!isInputValid} title="Format JSON (Alt+Shift+F)" aria-label="Format JSON">
+                  <Wand2 size={13} />
+                </button>
+                <button className="btn btn-ghost btn-icon-only" onClick={() => setJsonInput('')} disabled={!jsonInput} title="Clear input" aria-label="Clear input">
+                  <Trash2 size={13} />
+                </button>
               </div>
             </div>
+
+            <AnimatePresence initial={false}>
+              {(validation.message || serverError) && !validation.empty && (
+                <motion.div
+                  key="err"
+                  className="input-error"
+                  role="alert"
+                  initial={{ height: 0, opacity: 0 }}
+                  animate={{ height: 'auto', opacity: 1 }}
+                  exit={{ height: 0, opacity: 0 }}
+                  transition={{ duration: 0.15 }}
+                >
+                  <AlertCircle size={13} aria-hidden />
+                  <span className="input-error-text">{validation.message || serverError}</span>
+                  {validation.line && (
+                    <button className="link-btn" onClick={goToError}>Go to line {validation.line}</button>
+                  )}
+                </motion.div>
+              )}
+            </AnimatePresence>
+
             <div className="monaco-editor-wrapper">
+              {validation.empty && (
+                <div className="editor-empty">
+                  <FileJson size={22} aria-hidden />
+                  <div>Paste JSON here, drop a <code>.json</code> file, or start from a sample:</div>
+                  <div className="editor-empty-samples">
+                    {SAMPLES.map(s => (
+                      <button key={s.id} className="btn btn-ghost btn-sm" onClick={() => loadText(s.json, `Sample “${s.name}”`)}>{s.name}</button>
+                    ))}
+                  </div>
+                </div>
+              )}
               <Editor
                 height="100%"
                 language="json"
                 value={jsonInput}
                 onChange={v => { setJsonInput(v ?? ''); setServerError(null); }}
+                onMount={ed => { editorRef.current = ed; }}
                 theme={theme === 'dark' ? 'vs-dark' : 'vs'}
+                loading={<LoadingAnimation />}
                 options={{
                   minimap: { enabled: false },
                   fontSize: 13,
@@ -523,306 +558,196 @@ export default function App() {
                   padding: { top: 12, bottom: 12 },
                   renderLineHighlight: 'line',
                   overviewRulerLanes: 0,
+                  automaticLayout: true,
+                  ariaLabel: 'JSON input editor',
                 }}
               />
             </div>
-          </div>
+          </section>
 
           {/* Divider */}
           <div
             className={`panel-divider${isResizing ? ' resizing' : ''}`}
-            onMouseDown={() => setIsResizing(true)}
+            role="separator"
+            aria-orientation="vertical"
+            aria-valuenow={Math.round(dividerPos)}
+            aria-valuemin={25}
+            aria-valuemax={75}
+            aria-label="Resize panels"
+            tabIndex={0}
+            onPointerDown={onDividerPointerDown}
+            onPointerMove={onDividerPointerMove}
+            onPointerUp={() => setIsResizing(false)}
+            onPointerCancel={() => setIsResizing(false)}
+            onKeyDown={onDividerKey}
+            onDoubleClick={() => setDividerPos(42)}
           />
 
-          {/* ── Right Panel: Canvas ──────────────────────── */}
-          <div
-            className="panel"
-            style={{ flex: `0 0 calc(${100 - dividerPos}% - 6px)` }}
-          >
+          {/* ── Right Panel: Output ──────────────────────── */}
+          <section className="panel panel-output" style={{ flexBasis: `calc(${100 - dividerPos}% - 7px)` }} aria-label="Output">
             <div className="panel-header">
               <div className="panel-header-left">
-                <BarChart2 size={14} style={{ opacity: 0.4 }} />
-                <span className="panel-title">
-                  {viewMode === 'interactive' ? 'Infinite Canvas' : viewMode === 'diagram' ? 'Flowchart' : 'Mermaid Code'}
-                </span>
+                <BarChart2 size={14} className="panel-icon" aria-hidden />
+                <span className="panel-title">{viewTitle}</span>
                 {mermaidCode && (
-                  <div className="badge complete" style={{ fontSize: 10, padding: '2px 7px' }}>
-                    <div className="badge-dot" />
-                    Ready
-                  </div>
+                  <div className="badge complete badge-sm"><div className="badge-dot" />Ready</div>
                 )}
               </div>
               <div className="panel-header-right">
-                {/* View toggle */}
-                <div className="view-toggle">
-                  <button
-                    className={`view-toggle-btn${viewMode === 'interactive' ? ' active' : ''}`}
-                    onClick={() => setViewMode('interactive')}
-                  >
-                    Infinite Canvas
-                  </button>
-                  <button
-                    className={`view-toggle-btn${viewMode === 'diagram' ? ' active' : ''}`}
-                    onClick={() => setViewMode('diagram')}
-                  >
-                    Mermaid
-                  </button>
-                  <button
-                    className={`view-toggle-btn${viewMode === 'code' ? ' active' : ''}`}
-                    onClick={() => setViewMode('code')}
-                  >
-                    Code
-                  </button>
+                <div className="view-toggle" role="tablist" aria-label="Output view">
+                  {([['interactive', 'Canvas', 'Alt+1'], ['diagram', 'Mermaid', 'Alt+2'], ['code', 'Code', 'Alt+3']] as const).map(([m, label, key]) => (
+                    <button
+                      key={m}
+                      role="tab"
+                      aria-selected={viewMode === m}
+                      className={`view-toggle-btn${viewMode === m ? ' active' : ''}`}
+                      onClick={() => setViewMode(m)}
+                      title={`${label} (${key})`}
+                    >
+                      {label}
+                    </button>
+                  ))}
                 </div>
-
-                <button
-                  className="btn btn-ghost btn-icon-only"
-                  onClick={handleCopy}
-                  disabled={!mermaidCode}
-                  title="Copy code"
-                >
-                  {copied ? <Check size={13} strokeWidth={2.5} /> : <Copy size={13} />}
-                </button>
-
-                <button
-                  className="btn btn-ghost btn-icon-only"
-                  onClick={handleExport}
-                  disabled={!mermaidCode || viewMode !== 'diagram'}
-                  title="Export PNG"
-                >
-                  <Download size={13} />
-                </button>
-
-                <button
-                  className="btn btn-ghost btn-icon-only"
-                  onClick={() => { setMermaidCode(null); setStatus('idle'); setJobId(null); }}
-                  disabled={!mermaidCode}
-                  title="Reset"
-                >
+                <button className="btn btn-ghost btn-icon-only" onClick={handleReset} disabled={!mermaidCode && status !== 'failed'} title="Clear output" aria-label="Clear output">
                   <RefreshCw size={13} />
                 </button>
               </div>
             </div>
 
-            {/* Canvas Area */}
             <div className="mermaid-canvas-wrapper">
               <AnimatePresence mode="wait">
                 {isLoading ? (
-                  <motion.div
-                    key="loading"
-                    className="loading-state"
-                    initial={{ opacity: 0 }}
-                    animate={{ opacity: 1 }}
-                    exit={{ opacity: 0 }}
-                    transition={{ duration: 0.15 }}
-                  >
+                  <motion.div key="loading" className="loading-state" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.15 }}>
                     <LoadingAnimation />
-                    <span className="loading-label">AI is parsing your JSON…</span>
+                    <span className="loading-label">{status === 'pending' ? 'Submitting your JSON…' : 'Building the flowchart…'}</span>
                   </motion.div>
                 ) : status === 'failed' ? (
-                  <motion.div
-                    key="error"
-                    className="empty-state"
-                    initial={{ opacity: 0 }}
-                    animate={{ opacity: 1 }}
-                    exit={{ opacity: 0 }}
-                    transition={{ duration: 0.15 }}
-                  >
-                    <div className="empty-state-box" style={{ background: 'rgba(224, 82, 82, 0.12)', color: 'var(--status-error)' }}>
-                      <AlertCircle size={26} />
+                  <motion.div key="error" className="empty-state" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.15 }} role="alert">
+                    <div className="empty-state-box state-error"><AlertCircle size={26} /></div>
+                    <div className="empty-state-title state-error-text">Generation failed</div>
+                    <div className="empty-state-hint wide">
+                      {serverError || 'Failed to turn this JSON into a flowchart. Check your input or the server status.'}
                     </div>
-                    <div className="empty-state-title" style={{ color: '#f87171' }}>Generation Failed</div>
-                    <div className="empty-state-hint" style={{ maxWidth: 400, color: 'var(--text-secondary)' }}>
-                      {serverError || 'Failed to parse JSON into flowchart. Please verify your input or check server status.'}
+                    {apiState === 'offline' && (
+                      <div className="empty-state-hint wide">
+                        Start the backend with <code>cd backend &amp;&amp; python main.py</code> (expected at <code>{API_BASE_URL}</code>).
+                      </div>
+                    )}
+                    <div className="empty-actions">
+                      <button className="btn btn-primary" onClick={handleGenerate} disabled={!isInputValid}>
+                        <RefreshCw size={14} /> Try again
+                      </button>
+                      {generated && (
+                        <button className="btn btn-ghost" onClick={() => { setStatus('complete'); setViewMode('interactive'); }}>
+                          View canvas offline
+                        </button>
+                      )}
                     </div>
-                    <button
-                      className="btn btn-primary"
-                      style={{ marginTop: 16 }}
-                      onClick={handleGenerate}
-                    >
-                      <RefreshCw size={14} /> Try Again
-                    </button>
                   </motion.div>
-                ) : mermaidCode ? (
-                  <motion.div
-                    key="content"
-                    initial={{ opacity: 0 }}
-                    animate={{ opacity: 1 }}
-                    exit={{ opacity: 0 }}
-                    transition={{ duration: 0.2 }}
-                    style={{ width: '100%', height: '100%' }}
-                  >
+                ) : (mermaidCode || (status === 'complete' && generated)) && generated ? (
+                  <motion.div key={`content-${viewMode}`} initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }} transition={{ duration: 0.18 }} style={{ width: '100%', height: '100%' }}>
                     {viewMode === 'interactive' ? (
-                      <InfiniteCanvasFlow jsonInput={jsonInput} />
+                      <InfiniteCanvasFlow key={generated.run} jsonInput={generated.json} onToast={showToast} />
+                    ) : !mermaidCode ? (
+                      <div className="empty-state">
+                        <div className="empty-state-title">No Mermaid output</div>
+                        <div className="empty-state-hint wide">The backend didn't return a diagram. The canvas view works offline.</div>
+                      </div>
                     ) : viewMode === 'diagram' ? (
-                      <TransformWrapper
-                        initialScale={1}
-                        minScale={0.15}
-                        maxScale={8}
-                        wheel={{ step: 0.15 }}
-                        doubleClick={{ mode: 'reset' }}
-                        panning={{ velocityDisabled: false }}
-                        centerOnInit={true}
-                      >
-                        {({ zoomIn, zoomOut, resetTransform, centerView, setTransform, state }) => {
-                          const scalePercent = Math.round((state?.scale || 1) * 100);
-
-                          return (
-                            <div className={`diagram-canvas-container ${isFullscreen ? 'fullscreen' : ''}`}>
-                              <TransformComponent
-                                wrapperProps={{
-                                  style: {
-                                    width: '100%',
-                                    height: '100%',
-                                    cursor: 'grab',
-                                  },
-                                }}
-                                contentProps={{
-                                  style: {
-                                    width: '100%',
-                                    height: '100%',
-                                    display: 'flex',
-                                    alignItems: 'center',
-                                    justifyContent: 'center',
-                                  },
-                                }}
-                              >
-                                <MermaidChart chart={mermaidCode} />
-                              </TransformComponent>
-
-                              {/* ── Absolute Control Dock ─────────────────────── */}
-                              <div className="canvas-control-dock">
-                                {/* Zoom controls */}
-                                <div className="dock-group">
-                                  <button
-                                    className="dock-btn"
-                                    onClick={() => zoomOut(0.2)}
-                                    title="Zoom out (-)"
-                                  >
-                                    <ZoomOut size={14} />
-                                  </button>
-                                  <span className="dock-scale-badge" title="Current Zoom Scale">
-                                    {scalePercent}%
-                                  </span>
-                                  <button
-                                    className="dock-btn"
-                                    onClick={() => zoomIn(0.2)}
-                                    title="Zoom in (+)"
-                                  >
-                                    <ZoomIn size={14} />
-                                  </button>
-                                </div>
-
-                                <div className="dock-divider" />
-
-                                {/* Scale presets */}
-                                <div className="dock-group">
-                                  <button
-                                    className="dock-preset-btn"
-                                    onClick={() => setTransform(state.positionX, state.positionY, 0.5)}
-                                    title="Zoom 50%"
-                                  >
-                                    50%
-                                  </button>
-                                  <button
-                                    className="dock-preset-btn"
-                                    onClick={() => resetTransform()}
-                                    title="Reset Zoom 100%"
-                                  >
-                                    100%
-                                  </button>
-                                  <button
-                                    className="dock-preset-btn"
-                                    onClick={() => setTransform(state.positionX, state.positionY, 1.5)}
-                                    title="Zoom 150%"
-                                  >
-                                    150%
-                                  </button>
-                                </div>
-
-                                <div className="dock-divider" />
-
-                                {/* Canvas positioning & display */}
-                                <div className="dock-group">
-                                  <button
-                                    className="dock-btn"
-                                    onClick={() => centerView(1)}
-                                    title="Center View"
-                                  >
-                                    <Focus size={14} />
-                                  </button>
-                                  <button
-                                    className="dock-btn"
-                                    onClick={() => resetTransform()}
-                                    title="Reset View & Zoom"
-                                  >
-                                    <RotateCcw size={14} />
-                                  </button>
-                                  <button
-                                    className={`dock-btn ${isFullscreen ? 'active' : ''}`}
-                                    onClick={() => setIsFullscreen(!isFullscreen)}
-                                    title={isFullscreen ? 'Exit Fullscreen (Esc)' : 'Expand Canvas (Fullscreen)'}
-                                  >
-                                    {isFullscreen ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
-                                  </button>
-                                </div>
+                      <TransformWrapper initialScale={1} minScale={0.1} maxScale={8} wheel={{ step: 0.15 }} doubleClick={{ mode: 'reset' }} centerOnInit>
+                        {({ zoomIn, zoomOut, resetTransform, centerView, state }) => (
+                          <div className={`diagram-canvas-container${isFullscreen ? ' fullscreen' : ''}`}>
+                            <TransformComponent wrapperClass="diagram-transform-wrapper" contentClass="diagram-transform-content">
+                              <MermaidChart chart={mermaidCode} theme={theme} />
+                            </TransformComponent>
+                            <div className="canvas-control-dock" role="toolbar" aria-label="Diagram controls">
+                              <div className="dock-group">
+                                <button className="dock-btn" onClick={() => zoomOut(0.2)} title="Zoom out" aria-label="Zoom out"><ZoomOut size={14} /></button>
+                                <span className="dock-scale-badge">{Math.round((state?.scale || 1) * 100)}%</span>
+                                <button className="dock-btn" onClick={() => zoomIn(0.2)} title="Zoom in" aria-label="Zoom in"><ZoomIn size={14} /></button>
                               </div>
-
-                              {/* Pan instruction hint */}
-                              <div className="canvas-hint-pill">
-                                <Move size={11} /> Drag to pan · Scroll to zoom · Double-click to reset
+                              <div className="dock-divider" />
+                              <div className="dock-group">
+                                <button className="dock-btn" onClick={() => centerView(1)} title="Center view" aria-label="Center view"><Focus size={14} /></button>
+                                <button className="dock-btn" onClick={() => resetTransform()} title="Reset view" aria-label="Reset view"><RotateCcw size={14} /></button>
+                                <button
+                                  className={`dock-btn${isFullscreen ? ' active' : ''}`}
+                                  onClick={() => setIsFullscreen(f => !f)}
+                                  title={isFullscreen ? 'Exit fullscreen (Esc)' : 'Fullscreen'}
+                                  aria-label={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
+                                  aria-pressed={isFullscreen}
+                                >
+                                  {isFullscreen ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+                                </button>
                               </div>
                             </div>
-                          );
-                        }}
+                            <div className="canvas-hint-pill">
+                              <Move size={11} aria-hidden /> Drag to pan · Scroll to zoom · Double-click to reset
+                            </div>
+                          </div>
+                        )}
                       </TransformWrapper>
                     ) : (
-                      <MermaidCodeView code={mermaidCode} />
+                      <MermaidCodeView code={mermaidCode} theme={theme} />
                     )}
                   </motion.div>
                 ) : (
-                  <motion.div
-                    key="empty"
-                    className="empty-state"
-                    initial={{ opacity: 0 }}
-                    animate={{ opacity: 1 }}
-                    exit={{ opacity: 0 }}
-                    transition={{ duration: 0.15 }}
-                  >
-                    <div className="empty-state-box">
-                      <GitBranch size={22} />
-                    </div>
+                  <motion.div key="empty" className="empty-state" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.15 }}>
+                    <div className="empty-state-box"><GitBranch size={22} /></div>
                     <div className="empty-state-title">No diagram yet</div>
-                    <div className="empty-state-hint">
-                      Paste JSON on the left and press{' '}
-                      <span className="kbd">Ctrl</span>{' + '}<span className="kbd">Enter</span>
-                      {' '}or click <strong style={{ color: 'var(--text-secondary)' }}>Activate Flow</strong>
+                    <div className="empty-state-hint wide">
+                      Edit the JSON on the left, then press <kbd className="kbd">Ctrl</kbd> + <kbd className="kbd">Enter</kbd> or{' '}
+                      <strong>Generate</strong>. Press <kbd className="kbd">?</kbd> for all shortcuts.
                     </div>
+                    <button className="btn btn-primary" onClick={handleGenerate} disabled={!isInputValid}>
+                      <Play size={14} fill="currentColor" /> Generate
+                    </button>
                   </motion.div>
                 )}
               </AnimatePresence>
             </div>
-          </div>
+          </section>
         </div>
       </div>
 
       {/* ── Drag Overlay ──────────────────────────────────── */}
       <AnimatePresence>
         {isDragging && (
-          <motion.div
-            className="drag-overlay"
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.12 }}
-          >
+          <motion.div className="drag-overlay" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.12 }}>
             <div className="drag-zone">
-              <div className="drag-zone-icon">
-                <Upload size={52} strokeWidth={1.5} />
-              </div>
+              <div className="drag-zone-icon"><Upload size={52} strokeWidth={1.5} /></div>
               <div className="drag-zone-text">Drop your JSON file</div>
               <div className="drag-zone-sub">Supports .json files up to 500 KB</div>
             </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* ── Shortcuts dialog ─────────────────────────────── */}
+      <AnimatePresence>
+        {showHelp && (
+          <motion.div className="modal-backdrop" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onClick={() => setShowHelp(false)}>
+            <motion.div
+              className="modal"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="shortcuts-title"
+              initial={{ scale: 0.96, y: 8 }}
+              animate={{ scale: 1, y: 0 }}
+              exit={{ scale: 0.96, y: 8 }}
+              onClick={e => e.stopPropagation()}
+            >
+              <div className="modal-head">
+                <h2 id="shortcuts-title"><Keyboard size={16} /> Keyboard shortcuts</h2>
+                <button className="dock-icon-btn" onClick={() => setShowHelp(false)} aria-label="Close" autoFocus><X size={14} /></button>
+              </div>
+              <dl className="shortcut-list">
+                {SHORTCUTS.map(([k, d]) => (
+                  <React.Fragment key={k}><dt><kbd className="kbd">{k}</kbd></dt><dd>{d}</dd></React.Fragment>
+                ))}
+              </dl>
+              <p className="modal-foot">Canvas shortcuts work when the canvas is focused (click it first).</p>
+            </motion.div>
           </motion.div>
         )}
       </AnimatePresence>

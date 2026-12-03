@@ -52,3 +52,7 @@ Thumbs.db
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
+
+# Frontend source folder (overrides the Python lib/ rule above)
+!frontend/src/lib/
+!frontend/src/lib/**
