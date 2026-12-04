@@ -1,0 +1,16 @@
+name: docker-check
+on: [push, pull_request]
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose config -q && echo "COMPOSE_CONFIG ok"
+      - run: docker compose build && echo "BUILD ok"
+      - run: |
+          touch .env; for f in $(find . -name .env.example); do cp -n "$f" "${f%.example}"; done
+          docker compose up -d; sleep 45
+          docker compose ps -a --format '{{.Service}} {{.State}} {{.Status}}' | sed 's/^/SVC /'
+          docker compose logs --tail 15 | sed 's/^/LOG /'
+          test -z "$(docker compose ps -a --format '{{.State}}' | grep -v running)" && echo "UP ok" || { echo "UP failed"; exit 1; }
